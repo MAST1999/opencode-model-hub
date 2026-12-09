@@ -1,0 +1,12 @@
+# Prepared entry for the awesome-opencode list (github.com/awesome-opencode/awesome-opencode).
+#
+# Their submission rules require the repo to be public, maintained, at least
+# 30 days old, and have at least 25 stars, so this file waits until the repo
+# qualifies. Then: fork the list, copy this file to
+# data/plugins/opencode-zai-usage-guard.yaml, and open a PR
+# ("docs: add opencode-zai-usage-guard to plugins").
+name: opencode-zai-usage-guard
+repo: https://github.com/MAST1999/opencode-zai-usage
+tagline: Z.AI GLM Coding Plan usage in the sidebar, plus agent quota warnings that pause work until the reset.
+description: OpenCode V2 plugin for the Z.AI / GLM Coding Plan. Shows every quota window (5h, weekly, MCP) in the TUI sidebar with used percentage, local-timezone reset times, and a peak/off-peak indicator, refreshed after every agent turn. When a coding window crosses 95%, it warns every agent session on the subscription, including when the reset happens, so they wrap up, pause, and continue on their own after the reset. MCP windows never trigger the pause warning, and it never interrupts a running session.
+min_version: "2.0.0"

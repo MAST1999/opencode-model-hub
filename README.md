@@ -15,6 +15,37 @@ MCP     ░░░░░░░░░   2% · Dec 01 03:00
 The bar and percentage show how much of each window you have **used**; the
 line turns yellow above 50% used and red above 75%.
 
+## Install
+
+Requires [OpenCode](https://opencode.ai) **v2** and a GLM Coding Plan (Z.AI)
+subscription with its API key connected (`/connect` → Z.AI Coding Plan, or an
+environment variable — see [API key resolution](#api-key-resolution) below).
+
+```sh
+opencode plugin add opencode-zai-usage-guard
+```
+
+One command: installs the package from npm and registers it in your global
+OpenCode configuration. Updates and removal work the same way (`opencode
+plugin update`, `opencode plugin remove`, `opencode plugin list`).
+
+Prefer manual configuration, a pinned version, or a local checkout? Add it to
+`~/.config/opencode/opencode.json` (a project-level `.opencode/opencode.jsonc`
+works too):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "opencode-zai-usage-guard",
+    // other accepted forms:
+    // "opencode-zai-usage-guard@0.1.0"            (pinned)
+    // "github:MAST1999/opencode-zai-usage"         (straight from git)
+    // "/absolute/path/to/opencode-zai-usage"       (local checkout)
+    // { "package": "opencode-zai-usage-guard", "options": { … } }
+  ]
+}
+```
 ## Quota warnings
 
 When any **coding** window crosses `warnThreshold` (default 95%), the
@@ -102,7 +133,7 @@ without a restart. `getConfig` reports which source won (never the key).
 
 ```jsonc
 {
-  "package": "/path/to/opencode-zai-usage",
+  "package": "opencode-zai-usage-guard",
   "options": {
     // Provider IDs that activate the widget (defaults below).
     "providerIDs": ["zai-coding-plan", "zhipuai-coding-plan"],
@@ -182,6 +213,19 @@ bun test
 `test/usage.test.ts` covers parsing and formatting; `test/warn.test.ts`
 the warning state machine, targets, and copy.
 
+## Releasing
+
+Releases are tag-driven. Bump `version` in `package.json`, commit, then:
+
+```sh
+git tag vX.Y.Z
+git push origin main --tags
+```
+
+The Release workflow runs the full test suite, checks the tag against
+`package.json`, packs and smoke-tests the tarball, publishes to npm via
+[trusted publishing](https://docs.npmjs.com/publish-packages/using-trusted-publishing/)
+(no stored token), and creates the GitHub Release with the tarball attached.
 ## License
 
 [MIT](LICENSE) © 2026 Muhammad Amin Saffari Taheri

@@ -1,15 +1,42 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
-  "name": "opencode-zai-usage",
+  "name": "opencode-zai-usage-guard",
   "version": "0.1.0",
   "type": "module",
-  "private": true,
   "description": "OpenCode V2 plugin: Z.AI GLM Coding Plan usage in the TUI sidebar, plus 95% quota warnings that tell agents when to pause and continue after the reset",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "zai",
+    "z.ai",
+    "glm",
+    "zhipu",
+    "coding-plan",
+    "quota",
+    "usage"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MAST1999/opencode-zai-usage.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MAST1999/opencode-zai-usage/issues"
+  },
+  "homepage": "https://github.com/MAST1999/opencode-zai-usage#readme",
   "exports": {
     ".": "./index.ts",
     "./tui": "./tui.tsx",
     "./rpc": "./rpc.ts"
   },
+  "files": [
+    "index.ts",
+    "tui.tsx",
+    "rpc.ts",
+    "usage.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test"
