@@ -25,9 +25,10 @@ rediscover it. Updated: 2026-12-09 (v0.1.0 released).
 2. awesome-opencode listing — entry prepared at `.github/awesome-opencode-entry.yaml`.
    Their rules require 25+ stars and 30+ days of repo age (eligible ~2027-01-08 with
    stars). Submission: fork the list, copy the file to `data/plugins/opencode-zai-usage-guard.yaml`, open a PR.
-3. The warning toast has not been visually confirmed on screen — its plumbing matches
-   the working `updated` event and claim rows appear in storage; the first real ≥95%
-   crossing settles it.
+3. The TUI toast still needs an on-screen confirmation — look for "Z.AI quota"
+   toasts around the crossing times. The synthetic warning and restore ping are
+   confirmed live: 2026-12-09, 5h window at 95% — delivered to a real active session,
+   which acknowledged and continued after the reset.
 
 ## Decision log
 
@@ -113,6 +114,8 @@ rediscover it. Updated: 2026-12-09 (v0.1.0 released).
 
 - Live warning round trip in a throwaway session: warning received and
   acknowledged, agent paused; restore ping after rollover, agent resumed.
+- First production crossing 2026-12-09: 5h window reached 95%; the warning and the
+  after-reset ping both delivered to real sessions, zero manual steps.
 - Steering works (D7); the periodic check fires with no turns anywhere; dedup
   survives hot-reloads; MCP at 99% with coding at 5% warns nothing.
 - Installs verified from git and from npm in isolated sandboxes: a warm RPC
