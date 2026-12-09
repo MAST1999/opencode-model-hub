@@ -213,6 +213,10 @@ bun test
 `test/usage.test.ts` covers parsing and formatting; `test/warn.test.ts`
 the warning state machine, targets, and copy.
 
+Decisions, rationale, and maintainer recipes (sandbox testing, release
+checklist) live in [DECISIONS.md](DECISIONS.md); `AGENTS.md` carries the
+invariants for agent sessions working in this repo.
+
 ## Releasing
 
 Releases are tag-driven. Bump `version` in `package.json`, commit, then:
