@@ -107,6 +107,8 @@ beforeAll(async () => {
       timeoutMs: 2_000,
       warnEnabled: false,
       refreshAfterTurn: false,
+      // Test-only dummy key so D3 key resolution does not depend on a local credential store.
+      apiKey: "test-key",
       warnPeriodicMs: 0,
       gptSpawn,
     },
@@ -397,7 +399,7 @@ describe("actual request path: fake fetch + fake clock", () => {
     let reloadRpc: Record<string, (input?: unknown) => Promise<any>> = {}
     const reloadCtx: any = {
       location: { directory: "/home/mast" },
-      options: { minIntervalMs: 60_000, hubMinIntervalMs: 60_000, timeoutMs: 2_000, warnEnabled: false, refreshAfterTurn: false, warnPeriodicMs: 0, gptSpawn },
+      options: { minIntervalMs: 60_000, hubMinIntervalMs: 60_000, timeoutMs: 2_000, warnEnabled: false, refreshAfterTurn: false, warnPeriodicMs: 0, gptSpawn, apiKey: "test-key" },
       event: { subscribe: () => (async function* () { await new Promise(() => {}) })() },
       rpc: { register: async (_d: unknown, methods: Record<string, any>) => { reloadRpc = methods; return { events: { emit: async () => {} } } } },
       tool: { transform: async () => {} },

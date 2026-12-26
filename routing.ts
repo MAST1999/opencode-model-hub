@@ -328,6 +328,15 @@ function groupsOf(ref: string, config: RoutingConfig): string[] {
   return Object.entries(config.groups).filter(([, refs]) => refs.includes(ref)).map(([name]) => name)
 }
 
+const EFFORT_RANK: Record<string, number> = { low: 0, medium: 1, high: 2 }
+
+function desiredEffort(input: RecommendationInput): string {
+  const text = `${input.complexity ?? ""} ${input.priority ?? ""} ${input.capability ?? ""}`.toLowerCase()
+  if (/simple|mechanical|cheap|scoped/.test(text)) return "low"
+  if (/complex|deep|spatial|hard/.test(text)) return "high"
+  return "medium"
+}
+
 function candidateOrder(input: RecommendationInput, config: RoutingConfig): string[] {
   const seen = new Set<string>()
   const ordered: string[] = []
@@ -336,7 +345,17 @@ function candidateOrder(input: RecommendationInput, config: RoutingConfig): stri
     seen.add(ref)
     ordered.push(ref)
   }
-  if (input.model) add(input.model)
+  if (input.model) {
+    if (input.model in config.models) add(input.model)
+    else {
+      // Variant-less model selection: expand to configured efforts and let
+      // desiredEffort choose low/medium/high; an explicit #variant stays exact.
+      const variants = Object.keys(config.models)
+        .filter((ref) => ref.startsWith(`${input.model}#`) && (EFFORT_RANK[config.models[ref].effort ?? ""] !== undefined))
+        .sort((left, right) => (EFFORT_RANK[config.models[left].effort ?? ""] ?? 9) - (EFFORT_RANK[config.models[right].effort ?? ""] ?? 9))
+      for (const ref of variants) add(ref)
+    }
+  }
   if (input.group && config.groups[input.group]) for (const ref of config.groups[input.group]) add(ref)
   const agent = input.agent ? config.agents[input.agent] : undefined
   if (agent) {
@@ -370,7 +389,8 @@ export function recommend(
   if (catalog === undefined) warnings.push("Live model catalog unavailable; IDs and variants were checked against config only")
   if (hub.subscriptions.every((sub) => sub.status !== "ok")) warnings.push("No subscription has a healthy quota reading; treat capacity as unavailable")
 
-  if (input.model && !(input.model in config.models)) warnings.push(`model "${input.model}" is not in the routing config; no recommendations`)
+  const variantlessKnown = Object.keys(config.models).some((ref) => ref.startsWith(`${input.model}#`))
+  if (input.model && !(input.model in config.models) && !variantlessKnown) warnings.push(`model "${input.model}" is not in the routing config; no recommendations`)
   if (input.group && !(input.group in config.groups)) warnings.push(`group "${input.group}" is not in the routing config; no recommendations`)
   if (input.agent && !(input.agent in config.agents)) warnings.push(`agent "${input.agent}" is not in the routing config; no recommendations`)
   const base: Recommendation = {
@@ -470,6 +490,15 @@ export function recommend(
     } else if (priority === "quality") {
       if (model.cost === "cheap") score += 10
       if (model.cost === "premium") score -= 8
+    }
+    // Effort fit: low for simple scoped tasks, medium for ordinary
+    // planning/review/3D, high for complex reasoning/deep review/spatial work.
+    const want = desiredEffort(input)
+    const modelEffort = model.effort ?? ""
+    if (EFFORT_RANK[modelEffort] !== undefined) {
+      const distance = Math.abs(EFFORT_RANK[modelEffort] - EFFORT_RANK[want])
+      score += distance === 0 ? -18 : distance === 1 ? 0 : 18
+      reasons.push(`effort ${modelEffort}${distance === 0 ? " (fits)" : ""}`)
     }
     if (model.notes?.toLowerCase().includes("prefer")) score -= 5
 

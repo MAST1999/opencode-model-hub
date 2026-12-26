@@ -3,10 +3,9 @@
   // Advisory model routing for the Model Hub. Copy to
   // ~/.config/opencode/model-routing.jsonc and edit freely; the plugin loads
   // that file by default and falls back to this example when it is absent.
-  // Ranking follows ordinary agent preferences, groups, capability and cost.
-  // No subscription is preferred: each model is judged on what it can do and
-  // the real usage limits of the subscription that funds it. Recommendations
-  // are advisory — manual model overrides always win.
+  // Ranking follows ordinary agent preferences, groups, capability, cost and
+  // effort — no subscription is preferred. Recommendations are advisory;
+  // manual model overrides always win.
   "version": 1,
   "models": {
     "opencode-go/hy4-flash#high": {
@@ -76,18 +75,38 @@
       "variants": ["low", "high", "max"],
       "strengths": ["quality", "deep-problem", "review", "planning"],
       "weaknesses": ["3d"],
-      "effort": "max",
+      "effort": "high",
       "notes": "Max effort for hard problems and deep review."
+    },
+    "openai/gpt-6.3-astra#low": {
+      "providerSubscriptions": ["gpt"],
+      "modelSubscriptions": [],
+      "cost": "premium",
+      "variants": ["low", "medium", "high"],
+      "strengths": ["simple-scoped", "implementation", "mechanical", "3d"],
+      "weaknesses": ["complex-reasoning", "deep-review"],
+      "effort": "low",
+      "notes": "Low effort when Astra is chosen for a simple, tightly scoped task."
+    },
+    "openai/gpt-6.3-astra#medium": {
+      "providerSubscriptions": ["gpt"],
+      "modelSubscriptions": [],
+      "cost": "premium",
+      "variants": ["low", "medium", "high"],
+      "strengths": ["3d", "vision", "planning", "review", "quality"],
+      "weaknesses": ["cheap-batch"],
+      "effort": "medium",
+      "notes": "Medium effort for ordinary planning, review and 3D work."
     },
     "openai/gpt-6.3-astra#high": {
       "providerSubscriptions": ["gpt"],
       "modelSubscriptions": [],
       "cost": "premium",
-      "variants": ["low", "medium", "high", "xhigh", "max", "persistent"],
-      "strengths": ["3d", "vision", "complex-reasoning", "quality", "review"],
+      "variants": ["low", "medium", "high"],
+      "strengths": ["3d", "vision", "complex-reasoning", "deep-review", "complex-spatial", "quality"],
       "weaknesses": ["cheap-batch"],
       "effort": "high",
-      "notes": "3D, multimodal and complex reasoning work."
+      "notes": "High effort for complex reasoning, deep review and complex spatial work."
     }
   },
   "groups": {
@@ -102,12 +121,13 @@
       "opencode-go/deepseek-v4.1-flash#high"
     ],
     "3d": [
+      "openai/gpt-6.3-astra#medium",
       "openai/gpt-6.3-astra#high"
     ],
     "quality": [
       "zai-coding-plan/glm-5.4#high",
+      "openai/gpt-6.3-astra#medium",
       "zai-coding-plan/glm-5.4#max",
-      "openai/gpt-6.3-astra#high",
       "opencode-go/deepseek-v4.1-flash#high"
     ]
   },
@@ -116,7 +136,8 @@
       "models": [
         "opencode-go/muse-ember-1.1#medium",
         "opencode-go/deepseek-v4.1-flash#low",
-        "opencode-go/hy4-flash#high"
+        "opencode-go/hy4-flash#high",
+        "openai/gpt-6.3-astra#low"
       ],
       "groups": ["cheap-strong"]
     },
@@ -124,24 +145,25 @@
       "models": [
         "opencode-go/hy4-flash#high",
         "opencode-go/muse-ember-1.1#medium",
-        "opencode-go/deepseek-v4.1-flash#low",
-        "zai-coding-plan/glm-5.4#high"
+        "zai-coding-plan/glm-5.4#high",
+        "openai/gpt-6.3-astra#medium"
       ],
       "groups": ["cheap-strong", "quality"]
     },
     "review": {
       "models": [
         "zai-coding-plan/glm-5.4#high",
-        "openai/gpt-6.3-astra#high",
+        "openai/gpt-6.3-astra#medium",
+        "opencode-go/deepseek-v4.1-flash#high",
         "zai-coding-plan/glm-5.4#max",
-        "opencode-go/deepseek-v4.1-flash#high"
+        "openai/gpt-6.3-astra#high"
       ],
       "groups": ["quality", "strong-thinking"]
     },
     "orchestrator": {
       "models": [
         "zai-coding-plan/glm-5.4#high",
-        "openai/gpt-6.3-astra#high",
+        "openai/gpt-6.3-astra#medium",
         "opencode-go/deepseek-v4.1-flash#low",
         "opencode-go/hy4-flash#high",
         "opencode-go/muse-ember-1.1#medium"

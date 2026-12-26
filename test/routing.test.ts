@@ -26,7 +26,7 @@ const catalog: CatalogModel[] = [
   { id: "opencode-go/deepseek-v4.1-flash", providerID: "opencode-go", modelID: "deepseek-v4.1-flash", variants: ["low", "high", "max"] },
   { id: "opencode-go/deepseek-v4.1-flash-fast", providerID: "opencode-go", modelID: "deepseek-v4.1-flash-fast", variants: ["low", "high", "max"] },
   { id: "zai-coding-plan/glm-5.4", providerID: "zai-coding-plan", modelID: "glm-5.4", variants: ["low", "high", "max"] },
-  { id: "openai/gpt-6.3-astra", providerID: "openai", modelID: "gpt-6.3-astra", variants: ["low", "medium", "high", "xhigh", "max", "persistent"] },
+  { id: "openai/gpt-6.3-astra", providerID: "openai", modelID: "gpt-6.3-astra", variants: ["low", "medium", "high"] },
 ]
 
 function window(overrides: Partial<UsageWindow> = {}): UsageWindow {
@@ -221,7 +221,7 @@ describe("neutral advisory recommendations", () => {
 
   test("model_catalog group filter restricts models and relevant agents with full details", () => {
     const text = modelCatalogText(config, snapshot(20, 10, 10), catalog, NOW, { group: "cheap-strong" })
-    expect(text).toContain("3 matching of 8 configured")
+    expect(text).toContain("3 matching of 10 configured")
     expect(text).not.toContain("zai-coding-plan/glm-5.4#high:")
     expect(text).not.toContain("openai/gpt-6.3-astra#high:")
     expect(text).toContain("Group cheap-strong:")
@@ -232,5 +232,33 @@ describe("neutral advisory recommendations", () => {
     expect(text).toContain("weaknesses")
     expect(text).toContain("effort medium")
     expect(text).toContain("notes ")
+  })
+})
+
+describe("Astra effort tuning", () => {
+  test("variant-less Astra chooses low for simple scoped, medium for ordinary review/3D, high for complex/deep/spatial", () => {
+    const hub = snapshot(10, 10, 66)
+    const low = recommend({ model: "openai/gpt-6.3-astra", complexity: "simple", capability: "scoped" }, config, hub, catalog, NOW)
+    expect(low.ordered[0].model).toBe("openai/gpt-6.3-astra#low")
+    expect(low.ordered[0].reason).toContain("effort low (fits)")
+
+    const mediumReview = recommend({ model: "openai/gpt-6.3-astra", capability: "review" }, config, hub, catalog, NOW)
+    expect(mediumReview.ordered[0].model).toBe("openai/gpt-6.3-astra#medium")
+    const medium3d = recommend({ model: "openai/gpt-6.3-astra", capability: "3d" }, config, hub, catalog, NOW)
+    expect(medium3d.ordered[0].model).toBe("openai/gpt-6.3-astra#medium")
+
+    const highReasoning = recommend({ model: "openai/gpt-6.3-astra", complexity: "complex", capability: "complex-reasoning" }, config, hub, catalog, NOW)
+    expect(highReasoning.ordered[0].model).toBe("openai/gpt-6.3-astra#high")
+    const highSpatial = recommend({ model: "openai/gpt-6.3-astra", capability: "complex-spatial" }, config, hub, catalog, NOW)
+    expect(highSpatial.ordered[0].model).toBe("openai/gpt-6.3-astra#high")
+  })
+
+  test("explicit #variant override wins regardless of effort, and no duplicate unnecessary variants", () => {
+    const hub = snapshot(10, 10, 66)
+    const explicit = recommend({ model: "openai/gpt-6.3-astra#high", complexity: "simple" }, config, hub, catalog, NOW)
+    expect(explicit.ordered[0].model).toBe("openai/gpt-6.3-astra#high")
+    const astra = Object.keys(config.models).filter((ref) => ref.startsWith("openai/gpt-6.3-astra#"))
+    expect(astra).toEqual(["openai/gpt-6.3-astra#low", "openai/gpt-6.3-astra#medium", "openai/gpt-6.3-astra#high"])
+    expect(config.groups["3d"]).toEqual(["openai/gpt-6.3-astra#medium", "openai/gpt-6.3-astra#high"])
   })
 })

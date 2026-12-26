@@ -68,7 +68,11 @@ clean: models define `providerSubscriptions`, `modelSubscriptions` overrides,
 is preferred: ranking uses ordinary agent preference, capability and cost, with
 real availability safeguards only. See
 `~/.config/opencode/MODEL_BUDGET.md` for freshness and model-choice guidance,
-including `deepseek-v4.1-flash#low` (not the fast variant).
+including `deepseek-v4.1-flash#low` (not the fast variant). Astra uses three
+effort variants: `#low` for simple scoped tasks, `#medium` for ordinary
+planning/review/3D, and `#high` for complex reasoning, deep review and complex
+spatial work; selecting `openai/gpt-6.3-astra` without a variant picks the
+matching effort, while an explicit `#variant` override always wins.
 
 To adopt the recommended setup, copy the public example and adjust it freely:
 
