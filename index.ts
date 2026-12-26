@@ -20,12 +20,15 @@ import {
   finiteNumber,
   hubToolText,
   isRecord,
+  isSamePaceCycle,
+  isSamePaceText,
   paceAlertText,
   paceAlerts,
-  paceWarnCycle,
+  paceCycleBucket,
   paceWarnKey,
   unavailableSubscription,
   type HistoryPoint,
+  type PaceWarnEntry,
   type RawSubscription,
 } from "./hub.js"
 import {
@@ -1341,7 +1344,6 @@ export default Plugin.define({
 
     const hubWarnStateKey = `hub-warn-state/${shortHash(ctx.location.directory)}`
 
-    type PaceWarnEntry = { cycle: string; at: number }
     type PaceWarnState = { entries: Record<string, PaceWarnEntry> }
 
     async function loadPaceWarnState(): Promise<PaceWarnState> {
@@ -1368,10 +1370,9 @@ export default Plugin.define({
 
     /**
      * One actionable ahead-of-pace notice per (session, provider, window,
-     * cycle). Only sessions with work in flight are told — idle sessions are
-     * never written to or woken (D24/D25). MCP and display-only windows are
-     * excluded by paceAlerts; stale readings never warn. Warnings are
-     * advisory and never demote or block a model.
+     * cycle). Persisted dedup survives plugin reloads; reset-second drift,
+     * rolling resetAt advancement and repeated/racy fetches never duplicate
+     * the same notice. Only a genuine rollover (or changed text) warns again.
      */
     async function evaluatePaceAlerts(snapshot: HubSnapshot): Promise<void> {
       const now = Date.now()
@@ -1399,20 +1400,32 @@ export default Plugin.define({
 
       for (const sub of snapshot.subscriptions) {
         for (const alert of paceAlerts(sub, now)) {
-          const cycle = paceWarnCycle(alert.window)
+          const { window } = alert
+          if (window.resetAt === null || window.startAt === null) continue
+          const text = paceAlertText(sub, alert, now)
+          const textHash = shortHash(text)
           for (const session of active) {
-            const key = paceWarnKey(session.id, sub.id, alert.window)
-            if (state.entries[key]?.cycle === cycle) continue
-            const messageID = `msg_zai-hub-${shortHash(key)}-${shortHash(cycle)}-${session.id}`
+            const key = paceWarnKey(session.id, sub.id, window)
+            const previous = state.entries[key]
+            if (isSamePaceCycle(previous, window) || isSamePaceText(previous, text)) continue
+            const messageID = `msg_zai-hub-${shortHash(key)}-${paceCycleBucket(window)}-${session.id}`
             const failure = await sendSynthetic({
               sessionID: session.id,
               messageID,
-              text: paceAlertText(sub, alert, now),
-              description: `[model-hub] ${sub.name} ${alert.window.label || alert.window.id} ${alert.reason}`,
+              text,
+              description: `[model-hub] ${sub.name} ${window.label || window.id} ${alert.reason}`,
               metadata: { plugin: "zai-usage", kind: "pace-warning", provider: sub.id, window: alert.window.id },
               resume: false,
             })
-            if (failure === undefined) state.entries[key] = { cycle, at: now }
+            if (failure === undefined) {
+              state.entries[key] = {
+                anchorResetAt: window.resetAt,
+                anchorStartAt: window.startAt,
+                lastUsedPercent: window.usedPercent,
+                lastTextHash: textHash,
+                at: now,
+              }
+            }
           }
         }
       }

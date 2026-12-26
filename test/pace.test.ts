@@ -83,3 +83,52 @@ describe("ahead-of-pace advisory warnings", () => {
     expect(paceAlerts(go, NOW).every((a) => a.reason === "ahead" || a.reason === "projected")).toBe(true)
   })
 })
+
+
+describe("pace warning dedup across drift, rolling and genuine cycles", () => {
+  test("Codex weekly reset-second drift and rolling resetAt advancement stay in the same cycle", async () => {
+    const { isSamePaceCycle, isSamePaceText, paceCycleBucket, paceAlertText } = await import("../hub.js")
+    const { shortHash } = await import("../usage.js")
+    const reset28 = Math.floor(NOW / 1000) + 7 * 86_400
+    const weeklySub = decorateSubscription(
+      {
+        id: "gpt", name: "ChatGPT / Codex", status: "ok", level: "",
+        windows: [win({ id: "weekly", label: "Weekly", usedPercent: 26, remainingPercent: 74, resetAt: reset28 * 1000 })],
+        fetchedAt: NOW, source: "x", stale: false, integration: "x",
+      },
+      [],
+      NOW,
+    )
+    const weekly = weeklySub.windows[0]
+    const text = paceAlertText(weeklySub, { window: weekly, reason: "ahead" }, NOW)
+    const entry = {
+      anchorResetAt: weekly.resetAt!,
+      anchorStartAt: weekly.startAt!,
+      lastUsedPercent: 26,
+      lastTextHash: shortHash(text),
+      at: NOW,
+    }
+    const driftedWindow = { ...weekly, resetAt: (reset28 + 1) * 1000, startAt: (reset28 + 1) * 1000 - 7 * 86_400_000 }
+    const driftedSub = { ...weeklySub, windows: [driftedWindow] }
+    expect(isSamePaceCycle(entry, driftedWindow)).toBe(true)
+    expect(isSamePaceText(entry, paceAlertText(driftedSub, { window: driftedWindow, reason: "ahead" }, NOW))).toBe(true)
+    expect(paceCycleBucket(weekly)).toBe(paceCycleBucket(driftedWindow))
+
+    // Rolling 5h resetAt advances every second without a new cycle.
+    const rollingSub = decorateSubscription(
+      { id: "gpt", name: "ChatGPT / Codex", status: "ok", level: "", windows: [win({ usedPercent: 66, remainingPercent: 34, resetAt: NOW + 3 * 3_600_000 })], fetchedAt: NOW, source: "x", stale: false, integration: "x" },
+      [],
+      NOW,
+    )
+    const rolling = rollingSub.windows[0]
+    const rollingEntry = { anchorResetAt: rolling.resetAt!, anchorStartAt: rolling.startAt!, lastUsedPercent: 66, lastTextHash: "x", at: NOW }
+    const rollingAdvanced = { ...rolling, resetAt: rolling.resetAt! + 60_000, startAt: rolling.startAt! + 60_000 }
+    expect(isSamePaceCycle(rollingEntry, rollingAdvanced)).toBe(true)
+    expect(isSamePaceCycle(rollingEntry, { ...rolling, resetAt: rolling.resetAt! + 5 * 3_600_000, startAt: rolling.startAt! + 5 * 3_600_000, usedPercent: 12 })).toBe(false)
+
+    // Genuine new weekly cycle changes bucket and does not dedup.
+    const genuine = { ...weekly, resetAt: (reset28 + 7 * 86_400) * 1000, startAt: (reset28 + 7 * 86_400) * 1000 - 7 * 86_400_000, usedPercent: 26 }
+    expect(isSamePaceCycle(entry, genuine)).toBe(false)
+    expect(paceCycleBucket(weekly)).not.toBe(paceCycleBucket(genuine))
+  })
+})

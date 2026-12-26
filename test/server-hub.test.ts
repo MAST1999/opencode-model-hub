@@ -74,6 +74,7 @@ function makeResponse(spec: ResponseSpec): Response {
   return new Response(JSON.stringify(spec.body ?? {}), { status, headers })
 }
 
+const sharedStorage = new Map<string, unknown>()
 let rpc: Record<string, (input?: unknown) => Promise<any>>
 let tools: Map<string, (input?: unknown) => Promise<any>>
 let cleanup: (() => void | Promise<void>) | undefined
@@ -98,7 +99,6 @@ beforeAll(async () => {
 
   rpc = {}
   tools = new Map()
-  const storage = new Map<string, unknown>()
   const ctx: any = {
     location: { directory: "/home/mast" },
     options: {
@@ -127,9 +127,9 @@ beforeAll(async () => {
       },
     },
     storage: {
-      get: async (key: string) => storage.get(key),
-      set: async (key: string, value: unknown) => { storage.set(key, value) },
-      remove: async (key: string) => { storage.delete(key) },
+      get: async (key: string) => sharedStorage.get(key),
+      set: async (key: string, value: unknown) => { sharedStorage.set(key, value) },
+      remove: async (key: string) => { sharedStorage.delete(key) },
     },
     session: {
       list: async () => ({ data: activeSessions.map((s) => ({ ...s, time: { updated: clock, busy: clock } })) }),
@@ -366,4 +366,68 @@ describe("actual request path: fake fetch + fake clock", () => {
     await rpc.getHub({ force: true })
     await Bun.sleep(10)
     expect(syntheticCalls.length).toBeGreaterThan(before + first.length)
+  })
+  test("identical Codex Weekly notice does not recur on reset-second drift, races or plugin reload", async () => {
+    const baseReset = Math.floor(clock / 1000) + 10 * 86_400
+    const weeklyAhead = (usedPercent: number, resetSeconds: number) => ({
+      ordinaryUsageAllowed: true,
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: Math.floor(clock / 1000) + 3600 },
+          secondary: { usedPercent, windowDurationMins: 10080, resetsAt: resetSeconds },
+        },
+      },
+    })
+    const before = syntheticCalls.length
+    gptResult = weeklyAhead(26, baseReset)
+    await rpc.getHub({ force: true })
+    await Bun.sleep(10)
+    const first = syntheticCalls.slice(before).filter((c) => c.metadata.provider === "gpt")
+    expect(first.length).toBe(1)
+    expect(first[0].text).toContain("26% used")
+
+    // Reset seconds drift :28 -> :29 plus concurrent forced requests.
+    gptResult = weeklyAhead(26, baseReset + 1)
+    await Promise.all([rpc.getHub({ force: true }), rpc.getHub({ force: true })])
+    await Bun.sleep(10)
+    expect(syntheticCalls.slice(before).filter((c) => c.metadata.provider === "gpt")).toHaveLength(1)
+
+    // Plugin reload sharing persisted storage: dedup survives.
+    let reloadRpc: Record<string, (input?: unknown) => Promise<any>> = {}
+    const reloadCtx: any = {
+      location: { directory: "/home/mast" },
+      options: { minIntervalMs: 60_000, hubMinIntervalMs: 60_000, timeoutMs: 2_000, warnEnabled: false, refreshAfterTurn: false, warnPeriodicMs: 0, gptSpawn },
+      event: { subscribe: () => (async function* () { await new Promise(() => {}) })() },
+      rpc: { register: async (_d: unknown, methods: Record<string, any>) => { reloadRpc = methods; return { events: { emit: async () => {} } } } },
+      tool: { transform: async () => {} },
+      storage: {
+        get: async (key: string) => sharedStorage.get(key),
+        set: async (key: string, value: unknown) => { sharedStorage.set(key, value) },
+        remove: async (key: string) => { sharedStorage.delete(key) },
+      },
+      session: {
+        list: async () => ({ data: activeSessions.map((s) => ({ ...s, time: { updated: clock, busy: clock } })) }),
+        get: async () => undefined,
+        synthetic: async (input: any) => { syntheticCalls.push({ sessionID: input.sessionID, messageID: input.id, text: input.text, metadata: input.metadata }); return {} },
+      },
+      provider: { get: async () => ({ data: { settings: {} } }) },
+      model: { list: async () => ({ data: [] }) },
+    }
+    const reloadCleanup = (await plugin.setup(reloadCtx)) as (() => void | Promise<void>) | undefined
+    try {
+      await reloadRpc.getHub({ force: true })
+      await Bun.sleep(10)
+      expect(syntheticCalls.slice(before).filter((c) => c.metadata.provider === "gpt")).toHaveLength(1)
+
+      // Genuine new weekly cycle (reset +7d) with ahead-of-pace usage warns again.
+      gptResult = weeklyAhead(26, baseReset + 7 * 86_400)
+      await reloadRpc.getHub({ force: true })
+      await Bun.sleep(10)
+      const afterReset = syntheticCalls.slice(before).filter((c) => c.metadata.provider === "gpt")
+      expect(afterReset.length).toBe(2)
+      expect(afterReset[1].text).toContain("26% used")
+    } finally {
+      await reloadCleanup?.()
+    }
   })})

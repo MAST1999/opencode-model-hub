@@ -1,5 +1,5 @@
 import type { HubSnapshot, HubWindow, SubscriptionSnapshot, UsageWindow } from "./rpc.js"
-import { formatAge, formatClock, formatRelative } from "./usage.js"
+import { formatAge, formatClock, formatRelative, shortHash } from "./usage.js"
 export type { HubSnapshot, HubWindow, SubscriptionSnapshot }
 
 /**
@@ -744,4 +744,55 @@ export function paceAlertText(subscription: SubscriptionSnapshot, alert: PaceAle
     "You can adjust this session's work (choose a lighter task, another model, or continue if it fits). This is advisory — no automatic change.",
     "(Automated notice from the Model Hub plugin — not typed by the user.)",
   ].join("\n")
+}
+
+/** Persisted dedup record for one session/provider/window notice. */
+export type PaceWarnEntry = {
+  anchorResetAt: number
+  anchorStartAt: number
+  lastUsedPercent: number
+  /** Hash of the last sent text; identical notices are suppressed even on drift edges. */
+  lastTextHash: string
+  at: number
+}
+
+/** Coarse cycle bucket for stable message ids and genuine rollover detection. */
+export function paceCycleBucket(window: HubWindow): string {
+  if (window.resetAt === null || window.startAt === null) return "na"
+  const duration = Math.max(1, window.resetAt - window.startAt)
+  if (duration >= DAY_MS) return `d:${Math.floor(window.startAt / DAY_MS)}`
+  return `h:${Math.floor(window.startAt / HOUR_MS)}`
+}
+
+/**
+ * True when `window` is still the same quota cycle as a previously warned
+ * reading. Handles provider reset-second drift (e.g. Codex 08:58:28 → :29),
+ * rolling windows whose resetAt advances continuously, serialized reloads
+ * and repeated fetches — while still allowing a genuine rollover to warn.
+ */
+export function isSamePaceCycle(previous: PaceWarnEntry | undefined, window: HubWindow): boolean {
+  if (!previous || window.resetAt === null || window.startAt === null) return false
+  const usedDropped = window.usedPercent < previous.lastUsedPercent - 10
+  if (usedDropped) return false
+  const duration = Math.max(1, window.resetAt - window.startAt)
+  // Rolling windows advance resetAt with wall clock without changing
+  // allowance; a genuine rollover shows a full-duration advance with no rise.
+  if (isShortWindow(window.id)) {
+    const advancedFullCycle = window.resetAt >= previous.anchorResetAt + duration * 0.75
+    return !(advancedFullCycle && window.usedPercent <= previous.lastUsedPercent)
+  }
+  const tolerance = Math.min(15 * 60_000, Math.max(60_000, duration * 0.01))
+  if (Math.abs(window.resetAt - previous.anchorResetAt) <= tolerance) return true
+  const currentBucket = paceCycleBucket(window)
+  const previousBucket = paceCycleBucket({
+    ...window,
+    resetAt: previous.anchorResetAt,
+    startAt: previous.anchorStartAt,
+  })
+  return currentBucket === previousBucket
+}
+
+/** True when the exact notice text was already delivered for this key. */
+export function isSamePaceText(previous: PaceWarnEntry | undefined, text: string): boolean {
+  return previous !== undefined && previous.lastTextHash === shortHash(text)
 }
