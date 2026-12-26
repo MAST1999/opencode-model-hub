@@ -3,10 +3,11 @@
   "name": "opencode-zai-usage-guard",
   "version": "0.1.0",
   "type": "module",
-  "description": "OpenCode V2 plugin: Z.AI GLM Coding Plan usage in the TUI sidebar, plus 95% quota warnings that tell agents when to pause and continue after the reset",
+  "description": "OpenCode V2 Model Hub plugin: unified Z.AI, OpenCode Go, ChatGPT/Codex and Gemini quota snapshots, TUI and Desktop dashboards, quota warnings and advisory model routing tools",
   "license": "MIT",
   "keywords": [
     "opencode",
+    "opencode-desktop",
     "opencode-plugin",
     "zai",
     "z.ai",
@@ -27,22 +28,34 @@
   "exports": {
     ".": "./index.ts",
     "./tui": "./tui.tsx",
-    "./rpc": "./rpc.ts"
+    "./rpc": "./rpc.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "index.ts",
     "tui.tsx",
     "rpc.ts",
     "usage.ts",
+    "hub.ts",
+    "hubFormat.ts",
+    "gpt.ts",
+    "backoff.ts",
+    "routing.ts",
+    "model-routing.example.jsonc",
+    "gui/plugin.toml",
+    "gui/init.js",
+    "gui/icons/ring.svg",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui",
+    "test": "bun test",
+    "build:gui": "bun gui/build.mjs",
+    "check:gui": "bun gui/build.mjs --check && bun gui/check.mjs && tsc --noEmit -p gui"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.4.0"
+    "@opencode/plugin": "^2.6.0"
   },
   "peerDependencies": {
     "@opencode/theme": ">=2.3.2",
@@ -55,6 +68,7 @@
     "@opentui/core": ">=0.6.6",
     "@opentui/solid": ">=0.6.6",
     "@types/bun": "latest",
+    "esbuild": "^0.28.2",
     "solid-js": "^1.9.12",
     "typescript": "latest"
   }

@@ -1,17 +1,29 @@
 import { describe, expect, test } from "bun:test"
+import type { UsageWindow } from "../rpc.js"
 import {
+  DEFAULT_PROVIDER_IDS,
+  RESET_SETTLE_MS,
+  WEEKDAYS,
   errorSnapshot,
   formatAge,
   formatBar,
   formatClock,
   formatReset,
+  formatResetWith,
   isAuthFailure,
   isQuotaSuccess,
+  isRpcUnavailable,
+  matchesWidgetProvider,
   normalizeResetTime,
   parseQuotaResponse,
   peakStatus,
+  pendingReset,
   quotaErrorMessage,
   remainingTone,
+  rpcFailureMessage,
+  tightestWindow,
+  usageToolText,
+  widgetProviderIDs,
 } from "../usage.js"
 
 /**
@@ -185,6 +197,60 @@ describe("local-timezone formatting", () => {
   test("formatReset: past resets render as now", () => {
     expect(formatReset(Date.now() - 1000, Date.now())).toBe("now")
   })
+
+  test("formatResetWith takes every name from the caller", () => {
+    const now = Date.UTC(2026, 10, 23, 10, 0, 0)
+    const names = { clock: () => "14:32", weekday: () => "Tue", date: () => "Nov 30" }
+    expect(formatResetWith(names, now + 3_600_000, now)).toBe("14:32")
+    expect(formatResetWith(names, now + 3 * 86_400_000, now)).toBe("Tue 14:32")
+    expect(formatResetWith(names, now + 21 * 86_400_000, now)).toBe("Nov 30 14:32")
+    expect(formatResetWith(names, now - 1000, now)).toBe("now")
+  })
+
+  test("formatResetWith with the TUI's own names writes what formatReset writes", () => {
+    const now = Date.UTC(2026, 10, 23, 10, 0, 0)
+    const names = {
+      clock: formatClock,
+      weekday: (ms: number) => new Date(ms).toLocaleDateString(undefined, { weekday: "short" }),
+      date: (ms: number) => `${new Date(ms).toLocaleDateString(undefined, { month: "short" })} ${new Date(ms).getDate()}`,
+    }
+    for (const resetAt of [now + 60_000, now + 2 * 86_400_000, now + 30 * 86_400_000]) {
+      expect(formatResetWith(names, resetAt, now)).toBe(formatReset(resetAt, now))
+    }
+    expect(WEEKDAYS).toHaveLength(7)
+    expect(WEEKDAYS[0]).toBe("Sun")
+  })
+})
+
+describe("the Desktop part's RPC answers", () => {
+  // The shapes OpenCode Desktop 2.6.1 answered with on 2026-12-18 (DECISIONS.md, D20).
+  const failed = (type: string, message: string) => ({
+    ok: false,
+    status: 400,
+    text: JSON.stringify({ _tag: "RpcError", type, message }),
+    json: { _tag: "RpcError", type, message },
+    error: message,
+  })
+  const unavailable = failed("rpc.unavailable", "RPC is unavailable: zai.usage")
+  const unknownMethod = failed("rpc.method_not_found", "Unknown RPC method: zai.usage.nope")
+  const transport = { ok: false, status: 0, text: "", error: "Transport: Failed to fetch" }
+
+  test("only rpc.unavailable is worth asking again", () => {
+    expect(isRpcUnavailable(unavailable)).toBe(true)
+    // Without its body, the server's message says the same.
+    expect(isRpcUnavailable({ ok: false, status: 400, text: "", error: "RPC is unavailable: zai.usage" })).toBe(true)
+    expect(isRpcUnavailable(unknownMethod)).toBe(false)
+    expect(isRpcUnavailable(transport)).toBe(false)
+    expect(isRpcUnavailable({ ...unavailable, ok: true })).toBe(false)
+  })
+
+  test("the failure reads the server's message, else the transport's, else the status", () => {
+    expect(rpcFailureMessage(unavailable)).toBe("RPC is unavailable: zai.usage")
+    expect(rpcFailureMessage(unknownMethod)).toBe("Unknown RPC method: zai.usage.nope")
+    expect(rpcFailureMessage(transport)).toBe("Transport: Failed to fetch")
+    expect(rpcFailureMessage({ ok: false, status: 503, text: "" })).toBe("http status: 503")
+    expect(rpcFailureMessage({ ok: false, status: 0, text: "" })).toBe("usage unavailable")
+  })
 })
 
 describe("peak hours (Mon–Fri 14:00–18:00 SGT, fixed UTC+8)", () => {
@@ -244,5 +310,176 @@ describe("display helpers", () => {
     expect(snapshot.windows).toEqual([])
     expect(snapshot.error).toBe("boom")
     expect(snapshot.fetchedAt).toBe(123)
+  })
+})
+
+describe("compact indicator window", () => {
+  const windowOf = (id: string, kind: UsageWindow["kind"], usedPercent: number): UsageWindow => ({
+    id,
+    label: id,
+    kind,
+    usedPercent,
+    remainingPercent: 100 - usedPercent,
+    resetAt: null,
+    used: null,
+    quota: null,
+    remaining: null,
+  })
+
+  test("tightestWindow picks the coding window with the least headroom", () => {
+    const five = windowOf("5h", "coding", 61)
+    const weekly = windowOf("weekly", "coding", 84)
+    const mcp = windowOf("mcp", "mcp", 12)
+    expect(tightestWindow([five, weekly, mcp])).toBe(weekly)
+  })
+
+  test("tightestWindow prefers a coding window over a fuller MCP allowance", () => {
+    const five = windowOf("5h", "coding", 20)
+    const mcp = windowOf("mcp", "mcp", 97)
+    expect(tightestWindow([five, mcp])).toBe(five)
+  })
+
+  test("tightestWindow falls back to the fullest window of any kind", () => {
+    const mcp = windowOf("mcp", "mcp", 40)
+    const monthly = windowOf("monthly", "other", 55)
+    expect(tightestWindow([monthly, mcp])).toBe(monthly)
+    expect(tightestWindow([mcp])).toBe(mcp)
+  })
+
+  test("tightestWindow keeps the first of equals and leaves the list as it was", () => {
+    const five = windowOf("5h", "coding", 50)
+    const weekly = windowOf("weekly", "coding", 50)
+    const windows = [weekly, five]
+    expect(tightestWindow(windows)).toBe(weekly)
+    expect(windows).toEqual([weekly, five])
+  })
+
+  test("tightestWindow answers undefined without windows", () => {
+    expect(tightestWindow([])).toBeUndefined()
+  })
+})
+
+describe("widget provider gate", () => {
+  test("matchesWidgetProvider accepts the default provider IDs, any case", () => {
+    expect(DEFAULT_PROVIDER_IDS).toEqual(["zai-coding-plan", "zhipuai-coding-plan"])
+    expect(matchesWidgetProvider("zai-coding-plan", DEFAULT_PROVIDER_IDS)).toBe(true)
+    expect(matchesWidgetProvider("ZhipuAI-Coding-Plan", DEFAULT_PROVIDER_IDS)).toBe(true)
+  })
+
+  test("matchesWidgetProvider accepts IDs that name the plan family", () => {
+    expect(matchesWidgetProvider("my-zai-coding-plan-eu", DEFAULT_PROVIDER_IDS)).toBe(true)
+    expect(matchesWidgetProvider("zhipu", DEFAULT_PROVIDER_IDS)).toBe(true)
+    expect(matchesWidgetProvider("ZAI-CODING", [])).toBe(true)
+  })
+
+  test("matchesWidgetProvider accepts a configured ID by exact match only", () => {
+    expect(matchesWidgetProvider("acme-quota", ["Acme-Quota"])).toBe(true)
+    expect(matchesWidgetProvider("acme-quota-eu", ["acme-quota"])).toBe(false)
+  })
+
+  test("widgetProviderIDs trims, lowercases and falls back to the defaults", () => {
+    expect(widgetProviderIDs(undefined)).toEqual(DEFAULT_PROVIDER_IDS)
+    expect(widgetProviderIDs([])).toEqual(DEFAULT_PROVIDER_IDS)
+    expect(widgetProviderIDs([" Zai-Coding-Plan ", "", 3, null])).toEqual(["zai-coding-plan"])
+  })
+
+  test("matchesWidgetProvider rejects other providers and no selection", () => {
+    // "coding-plan" alone is the warning targets' rule (D8), not the widget's.
+    for (const providerID of ["anthropic", "opencode", "acme-coding-plan", "", null, undefined]) {
+      expect(matchesWidgetProvider(providerID, DEFAULT_PROVIDER_IDS)).toBe(false)
+    }
+  })
+})
+
+describe("reset watch", () => {
+  /** 2026-12-09 10:00 UTC; the snapshot under test was fetched a minute earlier. */
+  const NOW = Date.UTC(2026, 11, 9, 10, 0, 0)
+  const FETCHED = NOW - 60_000
+  const windowOf = (id: string, resetAt: number | null): UsageWindow => ({
+    id,
+    label: id,
+    kind: "coding",
+    usedPercent: 86,
+    remainingPercent: 14,
+    resetAt,
+    used: null,
+    quota: null,
+    remaining: null,
+  })
+
+  test("pendingReset names the earliest reset the fetch has not seen", () => {
+    const five = windowOf("5h", NOW + 3_600_000)
+    const weekly = windowOf("weekly", NOW + 2 * 86_400_000)
+    expect(pendingReset([weekly, five], FETCHED, NOW)).toEqual({ window: five, delayMs: 3_600_000 + RESET_SETTLE_MS })
+  })
+
+  test("pendingReset waits past the reset for the API to roll over", () => {
+    const justPassed = windowOf("5h", NOW - 1_000)
+    expect(pendingReset([justPassed], FETCHED, NOW)?.delayMs).toBe(RESET_SETTLE_MS - 1_000)
+    const passed = windowOf("5h", NOW - 10_000)
+    expect(pendingReset([passed], FETCHED, NOW)?.delayMs).toBe(0)
+  })
+
+  test("pendingReset ignores a reset the fetch already reflects, and a window without one", () => {
+    const settled = windowOf("5h", FETCHED - 1)
+    const open = windowOf("mcp", null)
+    expect(pendingReset([settled, open], FETCHED, NOW)).toBeUndefined()
+  })
+
+  test("pendingReset answers undefined without windows", () => {
+    expect(pendingReset([], FETCHED, NOW)).toBeUndefined()
+  })
+})
+
+describe("agent tool text", () => {
+  const NOW = Date.UTC(2026, 11, 9, 10, 0, 0)
+  const windowOf = (overrides: Partial<UsageWindow> = {}): UsageWindow => ({
+    id: "5h",
+    label: "5h",
+    kind: "coding",
+    usedPercent: 86,
+    remainingPercent: 14,
+    resetAt: NOW + 2 * 3_600_000,
+    used: null,
+    quota: null,
+    remaining: null,
+    ...overrides,
+  })
+
+  test("lists every window with used, left, absolute units and reset", () => {
+    const text = usageToolText(
+      {
+        ok: true,
+        level: "max",
+        windows: [
+          windowOf(),
+          windowOf({ id: "mcp", label: "MCP", kind: "mcp", usedPercent: 25, remainingPercent: 75, quota: 4000, remaining: 3000 }),
+        ],
+        fetchedAt: NOW - 120_000,
+        source: "api.z.ai",
+      },
+      NOW,
+    )
+    expect(text).toContain("max plan")
+    expect(text).toContain("2m ago")
+    expect(text).toContain(peakStatus(NOW).label)
+    expect(text).toContain("5h: 86% used, 14% left")
+    expect(text).toContain("resets ")
+    expect(text).toContain("MCP: 25% used, 75% left (3000 of 4000 left)")
+  })
+
+  test("a window without a reset time says so", () => {
+    const text = usageToolText({ ok: true, level: "", windows: [windowOf({ resetAt: null })], fetchedAt: NOW }, NOW)
+    expect(text).toContain("no reset time reported")
+  })
+
+  test("an empty window list still answers", () => {
+    const text = usageToolText({ ok: true, level: "", windows: [], fetchedAt: NOW }, NOW)
+    expect(text).toContain("No quota windows were reported.")
+  })
+
+  test("an error snapshot names the failure instead of numbers", () => {
+    const text = usageToolText(errorSnapshot("HTTP 401", NOW, "api.z.ai"), NOW)
+    expect(text).toContain("Z.AI usage unavailable from api.z.ai: HTTP 401")
   })
 })

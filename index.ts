@@ -2,17 +2,60 @@ import { Plugin } from "@opencode/plugin"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { ZaiUsageRpc, type UsageSnapshot, type UsageWindow } from "./rpc.js"
+import { fileURLToPath } from "node:url"
+import { ZaiUsageRpc, type HubSnapshot, type SubscriptionSnapshot, type UsageSnapshot, type UsageWindow } from "./rpc.js"
+import { readGptQuota, type GptQuotaResult, type SpawnFn } from "./gpt.js"
 import {
+  canAttempt,
+  recordFailure,
+  recordSuccess,
+  retryAfterMsOf,
+  retryInSeconds,
+  type BackoffState,
+} from "./backoff.js"
+import {
+  appendHistory,
+  clampPercent,
+  decorateSubscription,
+  finiteNumber,
+  hubToolText,
+  isRecord,
+  paceAlertText,
+  paceAlerts,
+  paceWarnCycle,
+  paceWarnKey,
+  unavailableSubscription,
+  type HistoryPoint,
+  type RawSubscription,
+} from "./hub.js"
+import {
+  catalogFromModelList,
+  modelCatalogText,
+  parseJSONC,
+  recommend,
+  recommendationText,
+  validateRoutingConfig,
+  type CatalogModel,
+  type RoutingConfig,
+} from "./routing.js"
+import {
+  DEFAULT_PROVIDER_IDS,
+  DEFAULT_WARN_THRESHOLDS,
   classifyWarnTargets,
+  commitActivation,
   commitRestore,
   commitWarn,
   errorSnapshot,
   evaluateQuota,
   isAuthFailure,
   isQuotaSuccess,
+  normalizeResetTime,
   normalizeWarnState,
   parseQuotaResponse,
+  planActivation,
+  deliveryOf,
+  heldOnListing,
+  planRestore,
   pruneWarnedSession,
   quotaErrorMessage,
   restoreCycleKey,
@@ -20,13 +63,17 @@ import {
   restoreMessageID,
   restoreMessageText,
   restoreToast,
+  sessionRunning,
   shortHash,
   TARGET_LOOKBACK_MS,
+  usageToolText,
   warnCycleKey,
   warnDescription,
   warnMessageID,
   warnMessageText,
   warnToast,
+  warnWindowFromState,
+  type RestoreLive,
   type WarnedSession,
   type WarnState,
   type WarnTarget,
@@ -46,7 +93,6 @@ import {
  * whichever yields a key first wins.
  */
 
-const DEFAULT_PROVIDER_IDS = ["zai-coding-plan", "zhipuai-coding-plan"]
 const AUTH_JSON_INTEGRATION_IDS = ["zai-coding-plan", "zhipuai-coding-plan", "zai", "zhipu", "bigmodel"]
 const DEFAULT_QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
 const BIGMODEL_QUOTA_URL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
@@ -60,9 +106,14 @@ type Options = {
   refreshDelayMs: number
   timeoutMs: number
   warnEnabled: boolean
-  warnThreshold: number
+  warnThresholds: number[]
   warnActiveWindowMs: number
+  warnWakeWindowMs: number
   warnPeriodicMs: number
+  hubMinIntervalMs: number
+  routingConfigPath: string | undefined
+  /** Injectable app-server spawner for tests; production uses the fixed local codex binary. */
+  gptSpawn: SpawnFn | undefined
 }
 
 /** A session record as far as the warning pipeline reads it. */
@@ -74,11 +125,14 @@ type SessionLike = {
   location?: { directory?: string }
 }
 
-/** What the warn pipeline did — surfaced through the simulate RPC. */
+/** What the warn pipeline did — surfaced through the simulate RPC. Every
+ *  target is either told now (`warned`, `restored`) or held for its next
+ *  run (`held`). */
 type EvaluationReport = {
   actions: string[]
-  warned: Array<{ sessionID: string; resume: boolean; messageID: string }>
-  restored: Array<{ sessionID: string; resume: boolean; messageID: string }>
+  warned: Array<{ sessionID: string; resume: boolean; working: boolean; messageID: string }>
+  restored: Array<{ sessionID: string; resume: boolean; working: boolean; messageID: string }>
+  held: Array<{ sessionID: string; notice: "warning" | "restore"; working: boolean }>
   failures: string[]
 }
 
@@ -94,6 +148,21 @@ function readOptions(raw: Record<string, unknown>): Options {
     typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback
   const percent = (value: unknown, fallback: number) =>
     typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100 ? value : fallback
+  const activeWindowMs = positive(raw.warnActiveWindowMs, 600_000)
+  // Several levels warn several times per cycle (60 then 80). The single
+  // warnThreshold option still works, and the default keeps the two crossings.
+  const configuredLevels = Array.isArray(raw.warnThresholds)
+    ? raw.warnThresholds.filter(
+        (value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 100,
+      )
+    : []
+  const legacyLevel =
+    typeof raw.warnThreshold === "number" ? percent(raw.warnThreshold, DEFAULT_WARN_THRESHOLDS[0]) : undefined
+  const warnThresholds = [
+    ...new Set(
+      configuredLevels.length > 0 ? configuredLevels : legacyLevel !== undefined ? [legacyLevel] : DEFAULT_WARN_THRESHOLDS,
+    ),
+  ].sort((left, right) => left - right)
   return {
     providerIDs: providerIDs.length > 0 ? providerIDs : DEFAULT_PROVIDER_IDS,
     apiKey: asString(raw.apiKey),
@@ -102,10 +171,22 @@ function readOptions(raw: Record<string, unknown>): Options {
     refreshAfterTurn: raw.refreshAfterTurn !== false,
     refreshDelayMs: positive(raw.refreshDelayMs, 4_000),
     timeoutMs: positive(raw.timeoutMs, 10_000),
-    warnEnabled: raw.warnEnabled !== false,
-    warnThreshold: percent(raw.warnThreshold, 95),
-    warnActiveWindowMs: positive(raw.warnActiveWindowMs, 600_000),
+    // Legacy fixed-percentage coding warnings are off; ahead-of-pace
+    // advisory notices cover every subscription instead.
+    warnEnabled: raw.warnEnabled === true,
+    warnThresholds,
+    warnActiveWindowMs: activeWindowMs,
+    // The wake cutoff is separate: warnActiveWindowMs also gates model-less
+    // targeting, so widening it would warn more sessions, not just wake them.
+    // The opt-in wake window, and the only way the plugin wakes an idle
+    // session (D25). 0 by default: an idle session is not written to at the
+    // crossing — it is owed the warning and reads it when it next starts a
+    // run (D24). Set a window to wake idle sessions at the crossing instead.
+    warnWakeWindowMs: positive(raw.warnWakeWindowMs, 0),
     warnPeriodicMs: positive(raw.warnPeriodicMs, 300_000),
+    hubMinIntervalMs: positive(raw.hubMinIntervalMs, 60_000),
+    routingConfigPath: asString(raw.routingConfigPath),
+    gptSpawn: typeof raw.gptSpawn === "function" ? (raw.gptSpawn as SpawnFn) : undefined,
   }
 }
 
@@ -282,6 +363,10 @@ export default Plugin.define({
     let lastFetchAt = 0
     let inFlight: Promise<UsageSnapshot> | undefined
     let lastErrorLogAt = 0
+    /** Retry-After header of the last failed ZAI response, if any. */
+    let zaiRetryAfterMs: number | null = null
+    /** Shared ZAI retry state for legacy, hub, UI and tools; owned by getUsage. */
+    let zaiBackoff: BackoffState | undefined
 
     // The RPC registration is created further below; emits guard on the
     // default no-op until then.
@@ -291,6 +376,7 @@ export default Plugin.define({
 
     async function fetchOnce(): Promise<UsageSnapshot> {
       const fetchedAt = Date.now()
+      zaiRetryAfterMs = null
       if (!resolvedKey) await resolveCredentials()
       if (!resolvedKey) return errorSnapshot("no API key found (options, env, auth.json, provider settings)", fetchedAt, resolvedQuotaURL ?? "")
       const url = resolvedQuotaURL ?? DEFAULT_QUOTA_URL
@@ -307,8 +393,10 @@ export default Plugin.define({
         })
         const payload: unknown = await response.json().catch(() => undefined)
         if (!response.ok) {
+          zaiRetryAfterMs = retryAfterMsOf(response.headers.get("retry-after"), Date.now())
           throw new Error(`HTTP ${response.status}`)
         }
+        zaiRetryAfterMs = null
         if (!isQuotaSuccess(payload)) {
           if (isAuthFailure(payload)) {
             // The cached key may be stale (rotated credential); re-resolve so
@@ -337,18 +425,34 @@ export default Plugin.define({
     }
 
     async function getUsage(force: boolean): Promise<UsageSnapshot> {
-      if (!force && snapshot && Date.now() - lastFetchAt < options.minIntervalMs) return snapshot
+      const now = Date.now()
+      // One in-flight read and one retry state for legacy, hub, UI, tools,
+      // post-turn and reset triggers.
       if (inFlight) return inFlight
+      if (!force && snapshot && now - lastFetchAt < options.minIntervalMs) return snapshot
+      if (!canAttempt(zaiBackoff, now)) {
+        if (snapshot?.ok === true) return { ...snapshot, stale: true }
+        return errorSnapshot(`Z.AI quota temporarily unavailable; try again in ${retryInSeconds(zaiBackoff, now)}s`, 0, resolvedQuotaURL ?? DEFAULT_QUOTA_URL)
+      }
       const run = (async () => {
         const next = await fetchOnce()
-        lastFetchAt = Date.now()
-        snapshot = next
-        void emitUpdated(next).catch(() => {})
-        // Every successful parse re-evaluates the warn threshold: post-turn
-        // refreshes, forced RPC fetches, and the periodic check all flow
-        // through here.
-        if (next.ok) enqueueEvaluation(next.windows)
-        return next
+        const settledAt = Date.now()
+        if (next.ok) {
+          zaiBackoff = recordSuccess()
+          lastFetchAt = settledAt
+          snapshot = next
+          void emitUpdated(next).catch(() => {})
+          // Every successful parse re-evaluates the warn threshold: post-turn
+          // refreshes, forced RPC fetches, and the periodic check all flow
+          // through here.
+          enqueueEvaluation(next.windows)
+          return next
+        }
+        // Count only real attempts; keep the last good reading with its old
+        // fetchedAt and never cache an error as fresh.
+        zaiBackoff = recordFailure(zaiBackoff, settledAt, next.error ?? "ZAI fetch failed", zaiRetryAfterMs)
+        if (snapshot?.ok === true) return { ...snapshot, stale: true }
+        return { ...next, fetchedAt: 0 }
       })()
       inFlight = run.then(
         (value) => {
@@ -362,7 +466,415 @@ export default Plugin.define({
       )
       return run
     }
+    /* ---------------- Model Hub: shared snapshots ------------------------ */
 
+    function stateDirectory(): string {
+      const xdg = process.env.XDG_STATE_HOME
+      if (xdg && xdg.trim()) return join(xdg, "opencode")
+      return join(homedir(), ".local", "state", "opencode")
+    }
+
+    /**
+     * Local OpenCode service auth for the supported usage limits API. Only the
+     * local service URL and password from service.json are read — never a
+     * provider OAuth token or API key. The password is never logged.
+     */
+    async function localServiceAuth(): Promise<{ url: string; authorization: string } | undefined> {
+      for (const base of [stateDirectory(), dataDirectory()]) {
+        try {
+          const parsed = JSON.parse(await readFile(join(base, "service.json"), "utf8")) as {
+            url?: unknown
+            password?: unknown
+          }
+          const url = asString(parsed.url)
+          const password = asString(parsed.password)
+          if (!url || !password) continue
+          return {
+            url: url.replace(/\/+$/, ""),
+            authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
+          }
+        } catch {
+          // Try the next known location.
+        }
+      }
+      return undefined
+    }
+
+    type LimitsAnswer = {
+      /** True when the supported limits API answered successfully; false means a transient fetch failure. */
+      ok: boolean
+      data?: Record<string, unknown>
+      error?: string
+      source: string
+      retryAfterMs?: number | null
+    }
+
+    /**
+     * One shared call to OpenCode's supported `/api/experimental/usage/limits`
+     * endpoint for Go and (if OpenCode exposes them) ChatGPT/Codex and Gemini.
+     * An unauthorized or missing workspace returns an explicit unavailability,
+     * never a guessed quota and never a direct call to a provider credential.
+     */
+    async function fetchSupportedLimits(): Promise<LimitsAnswer> {
+      const source = "OpenCode supported /api/experimental/usage/limits"
+      const auth = await localServiceAuth()
+      if (!auth) return { ok: false, error: "local OpenCode service connection temporarily unavailable", source }
+      const path = `/api/experimental/usage/limits?${new URLSearchParams({ "location[directory]": ctx.location.directory }).toString()}`
+      try {
+        const response = await fetch(`${auth.url}${path}`, {
+          method: "GET",
+          headers: { Authorization: auth.authorization, Accept: "application/json" },
+          signal: AbortSignal.timeout(options.timeoutMs),
+        })
+        const retryAfterMs = retryAfterMsOf(response.headers.get("retry-after"), Date.now())
+        if (response.status === 401) return { ok: false, error: "HTTP 401: not signed in to the supported usage integration", source, retryAfterMs }
+        if (!response.ok) return { ok: false, error: `HTTP ${response.status}`, source, retryAfterMs }
+        const body: unknown = await response.json().catch(() => undefined)
+        if (!isRecord(body)) return { ok: false, error: "unexpected response from usage limits API", source }
+        if (body.data === null || body.data === undefined) return { ok: false, error: "no signed-in workspace (data: null)", source }
+        if (!isRecord(body.data)) return { ok: false, error: "malformed usage limits payload", source }
+        return { ok: true, data: body.data, source }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error), source }
+      }
+    }
+
+    /** One supported meter -> one display window. */
+    function meterToWindow(id: string, label: string, kind: UsageWindow["kind"], meter: unknown): UsageWindow | undefined {
+      if (!isRecord(meter)) return undefined
+      // A missing or nonfinite percent is incomplete, not 0% used.
+      const percent = finiteNumber(meter.percent)
+      if (percent === null) return undefined
+      const usedPercent = clampPercent(percent)
+      return {
+        id,
+        label,
+        kind,
+        usedPercent,
+        remainingPercent: clampPercent(100 - usedPercent),
+        resetAt: normalizeResetTime(meter.resetsAt),
+        used: finiteNumber(meter.used),
+        quota: finiteNumber(meter.quota),
+        remaining: finiteNumber(meter.remaining),
+        limited: meter.limited === true,
+      }
+    }
+
+    function windowsFromMeters(meters: Record<string, unknown>, specs: ReadonlyArray<readonly [string, string, string, UsageWindow["kind"]]>): UsageWindow[] {
+      const out: UsageWindow[] = []
+      for (const [key, id, label, kind] of specs) {
+        if (key in meters) {
+          const window = meterToWindow(id, label, kind, meters[key])
+          if (window) out.push(window)
+        }
+      }
+      return out
+    }
+
+    function goSubscription(answer: LimitsAnswer, now: number): RawSubscription {
+      const go = answer.ok ? answer.data?.go : undefined
+      if (!isRecord(go)) {
+        return unavailableSubscription(
+          "go",
+          "OpenCode Go",
+          answer.ok ? "Go quota unavailable (not signed in)" : `Go quota temporarily unavailable: ${answer.error ?? "request failed"}`,
+          answer.source,
+          0,
+        )
+      }
+      const windows = windowsFromMeters(go, [
+        ["rolling", "5h", "5h", "coding"],
+        ["weekly", "weekly", "Weekly", "coding"],
+        ["monthly", "monthly", "Monthly", "other"],
+      ])
+      // Reject incomplete meter sets (missing or nonfinite percent) — never 0% healthy.
+      if (windows.length < 3) {
+        return unavailableSubscription("go", "OpenCode Go", "Go quota temporarily unavailable (incomplete meters)", answer.source, 0, "error")
+      }
+      return {
+        id: "go",
+        name: "OpenCode Go",
+        status: "ok",
+        level: "",
+        windows,
+        fetchedAt: now,
+        source: answer.source,
+        stale: false,
+        integration: answer.source,
+      }
+    }
+
+    /** Independent GPT quota from the official local codex app-server. */
+    function gptSubscription(result: GptQuotaResult, now: number): RawSubscription {
+      if (!result.ok) {
+        return unavailableSubscription("gpt", "ChatGPT / Codex", result.error ?? "GPT quota temporarily unavailable", result.source, 0)
+      }
+      const windows: UsageWindow[] = result.windows.map((window) => ({
+        id: window.id,
+        label: window.label,
+        kind: window.kind,
+        usedPercent: window.usedPercent,
+        remainingPercent: clampPercent(100 - window.usedPercent),
+        resetAt: window.resetsAtSeconds !== null ? window.resetsAtSeconds * 1000 : null,
+        used: null,
+        quota: null,
+        remaining: null,
+        limited: result.ordinaryUsageAllowed === false,
+      }))
+      return {
+        id: "gpt",
+        name: "ChatGPT / Codex",
+        status: "ok",
+        level: "",
+        windows,
+        fetchedAt: now,
+        source: result.source,
+        stale: false,
+        integration: result.source,
+      }
+    }
+
+    function geminiSubscription(answer: LimitsAnswer, now: number): RawSubscription {
+      const meters = answer.ok ? answer.data?.gemini : undefined
+      if (!isRecord(meters)) {
+        return unavailableSubscription("gemini", "Gemini", "Gemini quota unavailable", answer.source, 0)
+      }
+      const windows = windowsFromMeters(meters, [
+        ["5h", "5h", "5h", "coding"],
+        ["weekly", "weekly", "Weekly", "coding"],
+        ["monthly", "monthly", "Monthly", "other"],
+      ])
+      if (windows.length === 0) return unavailableSubscription("gemini", "Gemini", "Gemini quota unavailable", answer.source, 0, "error")
+      return {
+        id: "gemini",
+        name: "Gemini",
+        status: "ok",
+        level: "",
+        windows,
+        fetchedAt: now,
+        source: answer.source,
+        stale: false,
+        integration: answer.source,
+      }
+    }
+
+    async function zaiSubscription(force: boolean, now: number): Promise<RawSubscription> {
+      const current = await getUsage(force)
+      if (!current.ok) {
+        return unavailableSubscription("zai", "Z.AI Coding Plan", "Z.AI quota unavailable", "Z.AI monitor quota API", 0, "error")
+      }
+      return {
+        id: "zai",
+        name: "Z.AI Coding Plan",
+        status: "ok",
+        level: current.level,
+        windows: current.windows,
+        fetchedAt: current.fetchedAt,
+        source: current.source ?? "",
+        stale: current.stale === true,
+        integration: "Z.AI monitor quota API",
+      }
+    }
+
+    /** Keep the last good reading through a failed refresh, marked stale. */
+    function mergeStale(fresh: RawSubscription[], previous: SubscriptionSnapshot[] | undefined): RawSubscription[] {
+      if (!previous) return fresh
+      return fresh.map((sub) => {
+        if (sub.status === "ok") return sub
+        const last = previous.find((candidate) => candidate.id === sub.id)
+        if (!last || last.status !== "ok") return sub
+        return { ...last, stale: true, error: sub.error ?? `${sub.status}: last good reading kept`, fetchedAt: last.fetchedAt }
+      })
+    }
+
+    function pointsFrom(subscriptions: readonly RawSubscription[], now: number): HistoryPoint[] {
+      const points: HistoryPoint[] = []
+      for (const sub of subscriptions) {
+        if (sub.status !== "ok" || sub.stale) continue
+        for (const window of sub.windows) {
+          if (window.kind === "mcp") continue
+          points.push({
+            at: now,
+            subscriptionID: sub.id,
+            windowID: window.id,
+            usedPercent: window.usedPercent,
+            resetAt: window.resetAt,
+            limited: window.limited === true,
+          })
+        }
+      }
+      return points
+    }
+
+    type HubCache = {
+      snapshot: HubSnapshot
+      history: HistoryPoint[]
+      backoff: Partial<Record<string, BackoffState>>
+    }
+    let hubCache: HubCache | undefined
+    let hubInFlight: Promise<HubSnapshot> | undefined
+    let emitHubUpdated: (next: HubSnapshot) => Promise<void> = async () => {}
+
+    /** A provider in backoff keeps its last good reading only as stale, never fresh. */
+    function staleOrUnavailable(
+      previous: HubCache | undefined,
+      id: string,
+      state: BackoffState | undefined,
+      now: number,
+      name: string,
+      integration: string,
+    ): RawSubscription {
+      const hint = state && Number.isFinite(state.nextAt) ? `; try again in ${retryInSeconds(state, now)}s` : ""
+      const reason = state ? `${state.reason}${hint}` : "waiting to refresh"
+      const last = previous?.snapshot.subscriptions.find((sub) => sub.id === id)
+      if (last && last.status === "ok") return { ...last, stale: true, error: reason }
+      return unavailableSubscription(id, name, reason, integration, 0)
+    }
+
+    async function fetchHubOnce(force: boolean): Promise<{ snapshot: HubSnapshot; history: HistoryPoint[]; backoff: Partial<Record<string, BackoffState>> }> {
+      const now = Date.now()
+      const previous = hubCache
+      const backoff: Partial<Record<string, BackoffState>> = { ...(previous?.backoff ?? {}) }
+      const limitsSource = "OpenCode supported /api/experimental/usage/limits"
+
+      // getUsage owns the single ZAI retry state; GPT has its own independent
+      // app-server reader; Go/Gemini share the supported limits API answer.
+      const limitsDue = canAttempt(backoff.go, now) || canAttempt(backoff.gemini, now)
+      const gptDue = canAttempt(backoff.gpt, now)
+      const [limits, zai, gptResult] = await Promise.all([
+        limitsDue ? fetchSupportedLimits() : Promise.resolve(undefined),
+        zaiSubscription(force, now),
+        gptDue ? readGptQuota({ spawn: options.gptSpawn, timeoutMs: options.timeoutMs }) : Promise.resolve(undefined),
+      ])
+
+      const goSpecs: ReadonlyArray<readonly [string, string]> = [
+        ["go", "OpenCode Go"],
+        ["gemini", "Gemini"],
+      ]
+      const derived: RawSubscription[] = []
+      for (const [id, name] of goSpecs) {
+        if (!limits || !canAttempt(backoff[id], now)) {
+          derived.push(staleOrUnavailable(previous, id, backoff[id], now, name, limits?.source ?? limitsSource))
+          continue
+        }
+        const parsed = id === "go" ? goSubscription(limits, now) : geminiSubscription(limits, now)
+        if (!limits.ok) {
+          backoff[id] = recordFailure(backoff[id], now, parsed.error ?? limits.error ?? "request failed", limits.retryAfterMs ?? null)
+          derived.push(staleOrUnavailable(previous, id, backoff[id], now, name, limits.source))
+        } else if (parsed.status === "ok") {
+          backoff[id] = recordSuccess()
+          derived.push(parsed)
+        } else {
+          const permanent = id !== "go"
+          backoff[id] = recordFailure(backoff[id], now, parsed.error ?? "no quota windows", null, permanent)
+          derived.push(parsed)
+        }
+      }
+
+      let gptRaw: RawSubscription
+      if (!gptResult || !canAttempt(backoff.gpt, now)) {
+        gptRaw = staleOrUnavailable(previous, "gpt", backoff.gpt, now, "ChatGPT / Codex", "Official local codex app-server")
+      } else if (gptResult.ok) {
+        backoff.gpt = recordSuccess()
+        gptRaw = gptSubscription(gptResult, now)
+      } else {
+        // Independent exponential backoff for GPT; never permanent.
+        backoff.gpt = recordFailure(backoff.gpt, now, gptResult.error ?? "GPT quota temporarily unavailable")
+        gptRaw = staleOrUnavailable(previous, "gpt", backoff.gpt, now, "ChatGPT / Codex", gptResult.source)
+      }
+
+      // Stable order: Z.AI, Go, GPT, Gemini (Gemini hidden in the GUI).
+      const raw = mergeStale(
+        [zai, ...derived.filter((sub) => sub.id === "go"), gptRaw, ...derived.filter((sub) => sub.id !== "go")],
+        previous?.snapshot.subscriptions,
+      )
+      const history = appendHistory(previous?.history ?? [], pointsFrom(raw, now), now)
+      const subscriptions = raw.map((sub) => decorateSubscription(sub, history, now))
+      return { snapshot: { ok: subscriptions.some((sub) => sub.status === "ok"), subscriptions, fetchedAt: now }, history, backoff }
+    }
+
+    async function getHub(force: boolean): Promise<HubSnapshot> {
+      // One in-flight read for every trigger (auto, forced, post-turn, reset, RPC, UI).
+      if (hubInFlight) return hubInFlight
+      if (!force && hubCache && Date.now() - hubCache.snapshot.fetchedAt < options.hubMinIntervalMs) return hubCache.snapshot
+      const run = (async () => {
+        const { snapshot, history, backoff } = await fetchHubOnce(force)
+        hubCache = { snapshot, history, backoff }
+        void emitHubUpdated(snapshot).catch(() => {})
+        void enqueueStateTask(() => evaluatePaceAlerts(snapshot)).catch((error: unknown) =>
+          log(`pace warning evaluation failed: ${error instanceof Error ? error.message : String(error)}`),
+        )
+        return snapshot
+      })()
+      hubInFlight = run.then(
+        (value) => {
+          hubInFlight = undefined
+          return value
+        },
+        (error: unknown) => {
+          hubInFlight = undefined
+          throw error
+        },
+      )
+      return run
+    }
+    /* ---------------- Routing config ------------------------------------- */
+
+    const defaultRoutingPath = join(homedir(), ".config", "opencode", "model-routing.jsonc")
+    const bundledExamplePath = fileURLToPath(new URL("./model-routing.example.jsonc", import.meta.url))
+    type RoutingState = {
+      config: RoutingConfig | null
+      errors: string[]
+      warnings: string[]
+      path: string
+      catalog: CatalogModel[] | undefined
+      checkedAt: number
+    }
+    let routingState: RoutingState | undefined
+
+    async function liveCatalog(): Promise<CatalogModel[] | undefined> {
+      try {
+        const result = (await ctx.model.list()) as { data?: unknown[] } | unknown[]
+        const list = Array.isArray(result) ? result : (result?.data ?? [])
+        return catalogFromModelList(list)
+      } catch (error) {
+        log(`live model catalog unavailable: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+    }
+
+    async function loadRoutingConfig(refresh: boolean = false): Promise<RoutingState> {
+      if (!refresh && routingState && Date.now() - routingState.checkedAt < 60_000) return routingState
+      const path = options.routingConfigPath ?? defaultRoutingPath
+      let text: string | undefined
+      let source = path
+      try {
+        text = await readFile(path, "utf8")
+      } catch {
+        try {
+          text = await readFile(bundledExamplePath, "utf8")
+          source = bundledExamplePath
+        } catch {
+          // No example file shipped; validation will report the missing config.
+        }
+      }
+      const catalog = await liveCatalog()
+      if (text === undefined) {
+        routingState = { config: null, errors: [`routing config missing at ${path}`], warnings: [], path: source, catalog, checkedAt: Date.now() }
+        return routingState
+      }
+      try {
+        const parsed = parseJSONC(text)
+        const { valid, errors, warnings, config } = validateRoutingConfig(parsed, catalog)
+        if (!valid) log(`routing config invalid (${source}): ${errors.join("; ")}`)
+        routingState = { config: valid ? config : null, errors, warnings, path: source, catalog, checkedAt: Date.now() }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        log(`routing config parse failed (${source}): ${message}`)
+        routingState = { config: null, errors: [`parse error in ${source}: ${message}`], warnings: [], path: source, catalog, checkedAt: Date.now() }
+      }
+      return routingState
+    }
     /* ---------------- quota warnings ------------------------------------- */
 
     // One plugin instance runs per project location, but plugin storage is
@@ -493,6 +1005,9 @@ export default Plugin.define({
         return []
       }
       const now = Date.now()
+      const runningIDs = new Set(
+        sessions.filter((session) => sessionRunning(session.time, runningSessions.has(session.id))).map((session) => session.id),
+      )
       const candidates = sessions.map((session) => {
         const time = session.time ?? {}
         const lastActivityMs = Math.max(time.updated ?? 0, time.idle ?? 0, time.busy ?? 0, time.created ?? 0)
@@ -501,13 +1016,18 @@ export default Plugin.define({
           parentID: session.parentID ?? null,
           providerID: session.model?.providerID ?? null,
           lastActivityMs,
-          running: runningSessions.has(session.id) || (time.busy !== undefined && (time.idle ?? 0) < time.busy),
+          running: runningIDs.has(session.id),
+          // A parent waiting on a running subagent has work in flight too:
+          // its children are not warned directly, so the pause has to reach
+          // the parent for them to stop.
+          childrenRunning: sessions.some((other) => other.parentID === session.id && runningIDs.has(other.id)),
           seenInEvents: lastExecEventAt.has(session.id),
         }
       })
       let targets = classifyWarnTargets(candidates, {
         providerIDs: options.providerIDs,
         activeWindowMs: options.warnActiveWindowMs,
+        wakeWindowMs: options.warnWakeWindowMs,
         now,
       })
       if (restrict) targets = targets.filter((target) => restrict.includes(target.sessionID))
@@ -515,56 +1035,172 @@ export default Plugin.define({
     }
 
     /**
+     * Re-reads a target right before its message goes out (D25). The
+     * listing that found the targets can be tens of milliseconds old; a
+     * wake must reach only a session that still has a running subagent, a
+     * steer only one still in a run of its own, and a session that has
+     * since gone idle is held, not written to. Undefined when the session
+     * is no longer a target at all — gone, or off the provider.
+     */
+    async function refreshTarget(target: WarnTarget): Promise<WarnTarget | undefined> {
+      try {
+        const session = (await ctx.session.get({ sessionID: target.sessionID })) as SessionLike | undefined
+        if (!session) {
+          log(`warn target ${target.sessionID}: gone when re-read`)
+          return undefined
+        }
+        const at = Date.now()
+        const running = sessionRunning(session.time, runningSessions.has(session.id))
+        let childrenRunning = false
+        if (!running) {
+          const children = (await ctx.session.list({ parentID: session.id, limit: 50 })) as { data?: SessionLike[] } | SessionLike[]
+          childrenRunning = (Array.isArray(children) ? children : (children?.data ?? [])).some((child) =>
+            sessionRunning(child.time, runningSessions.has(child.id)),
+          )
+        }
+        const time = session.time ?? {}
+        const lastActivityMs = Math.max(time.updated ?? 0, time.idle ?? 0, time.busy ?? 0, time.created ?? 0)
+        return classifyWarnTargets(
+          [
+            {
+              sessionID: session.id,
+              parentID: session.parentID ?? null,
+              providerID: session.model?.providerID ?? null,
+              lastActivityMs,
+              running,
+              childrenRunning,
+              seenInEvents: lastExecEventAt.has(session.id),
+            },
+          ],
+          {
+            providerIDs: options.providerIDs,
+            activeWindowMs: options.warnActiveWindowMs,
+            wakeWindowMs: options.warnWakeWindowMs,
+            now: at,
+          },
+        )[0]
+      } catch (error) {
+        // Unreadable: held is not an option (its state is unknown), and a
+        // send could wake or park blindly — it misses this level, as a
+        // failed delivery would, but on the record.
+        log(`warn target ${target.sessionID} could not be re-read: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+    }
+
+    /** Whether a session is mid-run right now, read fresh: tracked by this
+     *  instance's events, or busy on its record with no later idle. */
+    async function runningNow(sessionID: string): Promise<boolean> {
+      try {
+        const session = (await ctx.session.get({ sessionID })) as SessionLike | undefined
+        return sessionRunning(session?.time, runningSessions.has(sessionID))
+      } catch {
+        return runningSessions.has(sessionID)
+      }
+    }
+
+    /** Running and archived flags of a restore's targets, read right before
+     *  the notices go out: a running one is told now, every other is owed.
+     *  A session that cannot be read counts as idle. A session that only
+     *  owes a warning needs no reading: it gets nothing either way. */
+    async function liveRestoreState(sessions: WarnedSession[]): Promise<Map<string, RestoreLive>> {
+      const live = new Map<string, RestoreLive>()
+      await Promise.all(
+        sessions
+          .filter((entry) => !entry.owed || entry.delivered)
+          .map(async (entry) => {
+            try {
+              const session = (await ctx.session.get({ sessionID: entry.sessionID })) as SessionLike | undefined
+              if (!session) return
+              live.set(entry.sessionID, {
+                running: sessionRunning(session.time, runningSessions.has(entry.sessionID)),
+                archived: Boolean(session.time?.archived),
+              })
+            } catch {
+              // Unreadable: the recorded state decides.
+            }
+          }),
+      )
+      return live
+    }
+
+    /**
      * The warn pipeline: threshold evaluation with dedup/hysteresis,
-     * delivery of synthetic messages to this location's sessions, and the
-     * after-reset ping. Warnings commit only after a message landed (no
-     * targets means retry on the next fetch); restore pings are consumed
-     * per delivered session, and undelivered ones retry via the pending
-     * list.
+     * telling this location's sessions, and the after-reset notice. Nothing
+     * is written into an idle session (D24) and nobody is woken without a
+     * running subagent (D25): a session with work in flight is told at once
+     * — a parent with a running child is woken — and an idle one is owed
+     * the notice and reads it when it next starts a run (deliverOwed). A
+     * warning commits once every target is resolved, told or held (no
+     * targets means retry on the next fetch); restore notices are consumed
+     * per delivered session, a failed one retries via the pending list, a
+     * held one waits for activation.
      */
     async function runEvaluation(
       windows: UsageWindow[],
       restrict?: string[],
       resumeOverride?: boolean,
     ): Promise<EvaluationReport> {
-      const report: EvaluationReport = { actions: [], warned: [], restored: [], failures: [] }
+      const report: EvaluationReport = { actions: [], warned: [], restored: [], held: [], failures: [] }
       if (!options.warnEnabled) return report
       const now = Date.now()
       const previous = await loadWarnState()
-      const { actions, state } = evaluateQuota(windows, previous, { warnThreshold: options.warnThreshold, now })
+      const { actions, state } = evaluateQuota(windows, previous, {
+        warnThreshold: options.warnThresholds[0],
+        warnThresholds: options.warnThresholds,
+        now,
+      })
       for (const action of actions) {
         if (action.kind === "restore") {
           const stillOver = windows.filter(
-            (window) => window.kind === "coding" && window.id !== action.window.id && window.usedPercent >= options.warnThreshold,
+            (window) => window.kind === "coding" && window.id !== action.window.id && window.usedPercent >= options.warnThresholds[0],
           )
-          const text = restoreMessageText(action.window, stillOver, now)
           const description = restoreDescription(action.window)
           const metadata = { plugin: "zai-usage", kind: "quota-restored", window: action.window.id }
+          // Nobody is woken at a reset (D25): a session running now is told
+          // at once and reads the notice in its current run; an idle one —
+          // whether or not it paused for the warning — is owed the notice
+          // for its next run, and one that only owes a warning gets nothing
+          // (D24).
+          const plan = planRestore(action.sessions, await liveRestoreState(action.sessions))
           const delivered: WarnedSession[] = []
-          await Promise.all(
-            action.sessions.map(async (target) => {
-              const messageID = restoreMessageID(action.window, target.sessionID)
-              const failure = await sendSynthetic({ sessionID: target.sessionID, messageID, text, description, metadata, resume: true })
-              if (failure === undefined) {
-                delivered.push({ sessionID: target.sessionID, messageID })
-                report.restored.push({ sessionID: target.sessionID, messageID, resume: true })
-              } else {
-                report.failures.push(`restore ${target.sessionID}: ${failure}`)
-              }
-            }),
-          )
+          let told = 0
+          const send = async (target: WarnedSession) => {
+            const messageID = restoreMessageID(action.window, target.sessionID)
+            const failure = await sendSynthetic({
+              sessionID: target.sessionID,
+              messageID,
+              text: restoreMessageText(action.window, stillOver, now),
+              description,
+              metadata,
+              resume: false,
+            })
+            if (failure === undefined) {
+              delivered.push(target)
+              told++
+              report.restored.push({ sessionID: target.sessionID, messageID, resume: false, working: target.working })
+            } else {
+              report.failures.push(`restore ${target.sessionID}: ${failure}`)
+            }
+          }
+          await Promise.all(plan.running.map((target) => send(target)))
+          for (const target of plan.owed) report.held.push({ sessionID: target.sessionID, notice: "restore", working: target.working })
           // Resolve the fired restore: delivered sessions are consumed;
-          // undelivered ones stay pending and retry on later fetches.
-          commitRestore(state, action.window.id, action.sessions, delivered)
+          // failed ones retry on later fetches, held ones wait for activation.
+          commitRestore(state, action.window.id, plan, delivered)
           report.actions.push(
-            `restore ${action.window.id} (${Math.round(action.window.usedPercent)}%): ${delivered.length}/${action.sessions.length} pinged`,
+            `restore ${action.window.id} (${Math.round(action.window.usedPercent)}%): woken 0, told ${told}/${plan.running.length} running, held ${plan.owed.length}, dropped ${plan.dropped.length}`,
           )
-          log(`quota restored for the ${action.window.id} window; pinged ${delivered.length} session(s)`)
+          log(
+            `quota restored for the ${action.window.id} window; woke nobody, told ${told} running, held ${plan.owed.length} for their next run`,
+          )
           const toast = restoreToast(action.window, stillOver)
           void emitToastedToast("restore", restoreCycleKey(action.window), { kind: "restored", ...toast }).catch(() => {})
         } else {
           const targets = await warnTargets(restrict)
-          const text = warnMessageText(action.windows, now)
+          const text = warnMessageText(action.windows, now, action.level, options.warnThresholds)
+          // A parent woken because its subagent still runs hears why.
+          const wokenText = warnMessageText(action.windows, now, action.level, options.warnThresholds, true)
           const description = warnDescription(action.windows)
           const metadata = {
             plugin: "zai-usage",
@@ -572,36 +1208,123 @@ export default Plugin.define({
             windows: action.windows.map((window) => window.id),
           }
           const delivered: WarnedSession[] = []
+          const held: WarnedSession[] = []
           await Promise.all(
             targets.map(async (target) => {
-              const messageID = warnMessageID(action.windows, target.sessionID)
-              const resume = resumeOverride ?? target.resume
-              const failure = await sendSynthetic({ sessionID: target.sessionID, messageID, text, description, metadata, resume })
+              const messageID = warnMessageID(action.windows, target.sessionID, action.level)
+              // Held on the listing when nothing in flight is woken here:
+              // holding is always safe — a run that started since the
+              // listing is told by its own activation (D24). The wake window
+              // counts, as it does after the re-read.
+              if (heldOnListing(target, resumeOverride)) {
+                held.push({ sessionID: target.sessionID, messageID, working: false, delivered: false, owed: true })
+                report.held.push({ sessionID: target.sessionID, notice: "warning", working: false })
+                return
+              }
+              // Read again right before sending (D25): a wake goes only to a
+              // session that still has a running subagent, a steer only to one
+              // still in a run of its own; one that has since gone idle is held.
+              const live = await refreshTarget(target)
+              if (!live) {
+                report.failures.push(`warn ${target.sessionID}: no longer a target when re-read`)
+                return
+              }
+              // A session with work in flight is told as it stands; simulate
+              // moves only a session with nothing in flight (deliveryOf).
+              const delivery = deliveryOf(live, resumeOverride)
+              if (delivery.held) {
+                held.push({ sessionID: target.sessionID, messageID, working: false, delivered: false, owed: true })
+                report.held.push({ sessionID: target.sessionID, notice: "warning", working: false })
+                return
+              }
+              const failure = await sendSynthetic({
+                sessionID: target.sessionID,
+                messageID,
+                text: delivery.wokenChild ? wokenText : text,
+                description,
+                metadata,
+                resume: delivery.resume,
+              })
               if (failure === undefined) {
-                delivered.push({ sessionID: target.sessionID, messageID })
-                report.warned.push({ sessionID: target.sessionID, resume, messageID })
+                delivered.push({ sessionID: target.sessionID, messageID, working: live.working, delivered: true, owed: false })
+                report.warned.push({ sessionID: target.sessionID, resume: delivery.resume, working: live.working, messageID })
               } else {
-                report.failures.push(`warn ${target.sessionID} (resume=${resume}): ${failure}`)
+                report.failures.push(`warn ${target.sessionID} (resume=${delivery.resume}): ${failure}`)
               }
             }),
           )
-          report.actions.push(
-            `warn ${action.windows.map((window) => `${window.id} ${Math.round(window.usedPercent)}%`).join("+")}: ${delivered.length}/${targets.length} warned`,
-          )
-          if (delivered.length > 0) {
-            commitWarn(state, action.windows.map((window) => window.id), delivered, now)
-            log(`warned ${delivered.length} session(s): ${description}`)
+          const warned = action.windows.map((window) => `${window.id} ${Math.round(window.usedPercent)}%`).join("+")
+          report.actions.push(`warn ${action.level}% (${warned}): ${delivered.length}/${targets.length} warned, ${held.length} held`)
+          if (delivered.length > 0 || held.length > 0) {
+            commitWarn(state, action.windows.map((window) => window.id), delivered, held, now, action.level)
+            log(`warned ${delivered.length} session(s), held ${held.length} for their next run: ${description}`)
           }
           // The toast is claimed per cycle and fires even when no session
           // matched — the human should hear about the crossing regardless.
           const toast = warnToast(action.windows, now)
-          void emitToastedToast("warn", warnCycleKey(action.windows), { kind: "warning", ...toast }).catch(() => {})
+          void emitToastedToast("warn", warnCycleKey(action.windows, action.level), { kind: "warning", ...toast }).catch(() => {})
         }
       }
       // Persist even without actions: cycle/lastPercent tracking must
       // survive restarts for rollover detection.
       await saveWarnState(state)
       return report
+    }
+
+    /**
+     * Delivers what a session is owed at the start of a run (D24): restore
+     * notices still in force, then one warning at the highest crossed level.
+     * Nothing is written into an idle session; a failed delivery stays owed.
+     */
+    async function deliverOwed(sessionID: string, startedAt?: number): Promise<void> {
+      if (!options.warnEnabled) return
+      const state = await loadWarnState()
+      const plan = planActivation(state, sessionID, { warnThreshold: options.warnThresholds[0] })
+      if (plan.restores.length === 0 && plan.warning === null && plan.expired.length === 0) return
+      const now = Date.now()
+      const reading = Object.entries(state.windows).map(([id, window]) => warnWindowFromState(id, window))
+      const restored: string[] = []
+      let warned = false
+      let running = true
+      for (const { windowID, window } of plan.restores) {
+        running = await runningNow(sessionID)
+        if (!running) break
+        const stillOver = reading.filter((other) => other.id !== windowID && other.usedPercent >= options.warnThresholds[0])
+        const messageID = restoreMessageID(window, sessionID)
+        const failure = await sendSynthetic({
+          sessionID,
+          messageID,
+          text: restoreMessageText(window, stillOver, now),
+          description: restoreDescription(window),
+          metadata: { plugin: "zai-usage", kind: "quota-restored", window: windowID },
+          resume: false,
+        })
+        if (failure === undefined) restored.push(windowID)
+        else log(`owed restore for ${windowID} to ${sessionID} failed: ${failure}`)
+      }
+      if (running && plan.warning) {
+        running = await runningNow(sessionID)
+        if (running) {
+          const { windows, level, messageID } = plan.warning
+          const failure = await sendSynthetic({
+            sessionID,
+            messageID,
+            text: warnMessageText(windows, now, level, options.warnThresholds),
+            description: warnDescription(windows),
+            metadata: { plugin: "zai-usage", kind: "quota-warning", windows: windows.map((window) => window.id) },
+            resume: false,
+          })
+          warned = failure === undefined
+          if (!warned) log(`owed warning to ${sessionID} failed: ${failure}`)
+        }
+      }
+      if (!running) log(`session ${sessionID} went idle before its owed notices were told; they stay owed`)
+      commitActivation(state, plan, { restored, warned })
+      await saveWarnState(state)
+      const delay = startedAt === undefined ? "" : ` ${Date.now() - startedAt} ms after the run started`
+      log(
+        `session ${sessionID} started: told ${restored.length} owed restore(s), ${warned ? 1 : 0} owed warning(s), released ${plan.expired.length}${delay}`,
+      )
     }
 
     /** Claims the toast for a cycle, then emits it to every open TUI. */
@@ -614,25 +1337,101 @@ export default Plugin.define({
       await emitWarning(payload)
     }
 
+    /* ---------------- ahead-of-pace advisory warnings ------------------- */
+
+    const hubWarnStateKey = `hub-warn-state/${shortHash(ctx.location.directory)}`
+
+    type PaceWarnEntry = { cycle: string; at: number }
+    type PaceWarnState = { entries: Record<string, PaceWarnEntry> }
+
+    async function loadPaceWarnState(): Promise<PaceWarnState> {
+      try {
+        const raw = (await ctx.storage.get(hubWarnStateKey)) as { entries?: Record<string, PaceWarnEntry> } | undefined
+        const entries: Record<string, PaceWarnEntry> = {}
+        const cutoff = Date.now() - 7 * 86_400_000
+        for (const [key, value] of Object.entries(raw?.entries ?? {})) {
+          if (value && typeof value.at === "number" && value.at >= cutoff) entries[key] = value
+        }
+        return { entries }
+      } catch {
+        return { entries: {} }
+      }
+    }
+
+    async function savePaceWarnState(state: PaceWarnState): Promise<void> {
+      try {
+        await ctx.storage.set(hubWarnStateKey, state as never)
+      } catch {
+        // Storage failures fail open; dedup is best-effort.
+      }
+    }
+
+    /**
+     * One actionable ahead-of-pace notice per (session, provider, window,
+     * cycle). Only sessions with work in flight are told — idle sessions are
+     * never written to or woken (D24/D25). MCP and display-only windows are
+     * excluded by paceAlerts; stale readings never warn. Warnings are
+     * advisory and never demote or block a model.
+     */
+    async function evaluatePaceAlerts(snapshot: HubSnapshot): Promise<void> {
+      const now = Date.now()
+      const state = await loadPaceWarnState()
+      let sessions: SessionLike[] = []
+      try {
+        sessions = await listLocationSessions()
+      } catch (error) {
+        log(`pace warning session list failed: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
+      const runningIDs = new Set(
+        sessions.filter((session) => sessionRunning(session.time, runningSessions.has(session.id))).map((session) => session.id),
+      )
+      const active = sessions.filter((session) => {
+        if (session.parentID) return false
+        const time = session.time ?? {}
+        const lastActivityMs = Math.max(time.updated ?? 0, time.idle ?? 0, time.busy ?? 0, time.created ?? 0)
+        const running = runningIDs.has(session.id)
+        const childrenRunning = sessions.some((other) => other.parentID === session.id && runningIDs.has(other.id))
+        if (!running && !childrenRunning) return false
+        return now - lastActivityMs <= options.warnActiveWindowMs
+      })
+      if (active.length === 0) return
+
+      for (const sub of snapshot.subscriptions) {
+        for (const alert of paceAlerts(sub, now)) {
+          const cycle = paceWarnCycle(alert.window)
+          for (const session of active) {
+            const key = paceWarnKey(session.id, sub.id, alert.window)
+            if (state.entries[key]?.cycle === cycle) continue
+            const messageID = `msg_zai-hub-${shortHash(key)}-${shortHash(cycle)}-${session.id}`
+            const failure = await sendSynthetic({
+              sessionID: session.id,
+              messageID,
+              text: paceAlertText(sub, alert, now),
+              description: `[model-hub] ${sub.name} ${alert.window.label || alert.window.id} ${alert.reason}`,
+              metadata: { plugin: "zai-usage", kind: "pace-warning", provider: sub.id, window: alert.window.id },
+              resume: false,
+            })
+            if (failure === undefined) state.entries[key] = { cycle, at: now }
+          }
+        }
+      }
+      await savePaceWarnState(state)
+    }
+
     /* ---------------- refresh after each turn --------------------------- */
 
     const eventController = new AbortController()
     let refreshTimer: ReturnType<typeof setTimeout> | undefined
-    // Sessions currently mid-execution (started, no terminal event yet) —
-    // these are warned with resume:false so nothing is woken mid-run.
     const runningSessions = new Set<string>()
-    // Last execution event per session in this location — the fallback for
-    // sessions whose record carries no model provider.
     const lastExecEventAt = new Map<string, number>()
 
     function scheduleTurnRefresh(): void {
       if (!options.refreshAfterTurn) return
-      // Give the billing pipeline a moment to record the turn, and coalesce
-      // bursts (parallel subagents finishing together) into one fetch.
       clearTimeout(refreshTimer)
       refreshTimer = setTimeout(() => {
         refreshTimer = undefined
-        void getUsage(true).catch(() => {})
+        void getHub(true).catch(() => {})
       }, options.refreshDelayMs)
     }
 
@@ -641,7 +1440,6 @@ export default Plugin.define({
         const session = (await ctx.session.get({ sessionID })) as { location?: { directory?: string } } | undefined
         if (!session) return false
         const directory = session.location?.directory
-        // Without a directory there is nothing to compare; accept it.
         return !directory || directory === ctx.location.directory
       } catch {
         return false
@@ -664,15 +1462,15 @@ export default Plugin.define({
           const sessionID = (event.data as { sessionID?: string }).sessionID
           if (!sessionID) continue
           if (event.type === "session.deleted") {
-            // Deleted anywhere on the server: drop it from this location's
-            // ping targets.
             void enqueueStateTask(async () => {
               const state = await loadWarnState()
               if (pruneWarnedSession(state, sessionID)) await saveWarnState(state)
             }).catch(() => {})
             continue
           }
-          if (!(await sessionInThisLocation(sessionID))) continue
+          const eventDirectory = (event as { location?: { directory?: string } }).location?.directory
+          const here = eventDirectory ? eventDirectory === ctx.location.directory : await sessionInThisLocation(sessionID)
+          if (!here) continue
           const at = Date.now()
           lastExecEventAt.set(sessionID, at)
           if (lastExecEventAt.size > 1000) {
@@ -682,6 +1480,10 @@ export default Plugin.define({
           }
           if (event.type === "session.execution.started") {
             runningSessions.add(sessionID)
+            const startedAt = (event as { created?: number }).created
+            void enqueueStateTask(() => deliverOwed(sessionID, typeof startedAt === "number" ? startedAt : undefined)).catch((error: unknown) =>
+              log(`owed delivery to ${sessionID} failed: ${error instanceof Error ? error.message : String(error)}`),
+            )
             continue
           }
           runningSessions.delete(sessionID)
@@ -696,27 +1498,26 @@ export default Plugin.define({
       }
     })()
 
-    // Crossings caused by other projects — and the after-reset ping while
-    // every warned session is paused — still need a fetch even when no
-    // session in this location runs a turn. Zero disables.
     let warnPeriodicTimer: ReturnType<typeof setInterval> | undefined
     if (options.warnEnabled && options.warnPeriodicMs > 0) {
       warnPeriodicTimer = setInterval(() => {
-        void getUsage(false).catch(() => {})
+        void getHub(false).catch(() => {})
       }, options.warnPeriodicMs)
     }
 
     /* ---------------- RPC ----------------------------------------------- */
 
     const rpcRegistration = await ctx.rpc.register(ZaiUsageRpc, {
+      getHub: async (input) => {
+        const force = (input as { force?: boolean } | undefined)?.force === true
+        return getHub(force)
+      },
       getUsage: async (input) => {
         const force = (input as { force?: boolean } | undefined)?.force === true
         return getUsage(force)
       },
       getConfig: async () => {
         if (!resolvedKey || Date.now() - lastFetchAt > 3_600_000) {
-          // Re-resolve lazily so a rotated credential is picked up without a
-          // server restart; keep a known-good key when we have one.
           const previous = resolvedKey
           await resolveCredentials()
           resolvedKey ??= previous
@@ -729,8 +1530,10 @@ export default Plugin.define({
           minIntervalMs: options.minIntervalMs,
           refreshAfterTurn: options.refreshAfterTurn,
           warnEnabled: options.warnEnabled,
-          warnThreshold: options.warnThreshold,
+          warnThreshold: options.warnThresholds[0],
+          warnThresholds: options.warnThresholds,
           warnActiveWindowMs: options.warnActiveWindowMs,
+          warnWakeWindowMs: options.warnWakeWindowMs,
           warnPeriodicMs: options.warnPeriodicMs,
         }
       },
@@ -755,32 +1558,10 @@ export default Plugin.define({
         const usedPercent = clamp(typeof request.usedPercent === "number" ? request.usedPercent : 97)
         const mcpUsedPercent = clamp(typeof request.mcpUsedPercent === "number" ? request.mcpUsedPercent : 4)
         const windows: UsageWindow[] = [
-          {
-            id: "5h",
-            label: "5h",
-            kind: "coding",
-            usedPercent,
-            remainingPercent: 100 - usedPercent,
-            resetAt,
-            used: null,
-            quota: null,
-            remaining: null,
-          },
-          {
-            id: "mcp",
-            label: "MCP",
-            kind: "mcp",
-            usedPercent: mcpUsedPercent,
-            remainingPercent: 100 - mcpUsedPercent,
-            resetAt: now + 7 * 86_400_000,
-            used: null,
-            quota: null,
-            remaining: null,
-          },
+          { id: "5h", label: "5h", kind: "coding", usedPercent, remainingPercent: 100 - usedPercent, resetAt, used: null, quota: null, remaining: null },
+          { id: "mcp", label: "MCP", kind: "mcp", usedPercent: mcpUsedPercent, remainingPercent: 100 - mcpUsedPercent, resetAt: now + 7 * 86_400_000, used: null, quota: null, remaining: null },
         ]
         const report = await enqueueStateTask(async () => {
-          // Inside the chain so a queued evaluation cannot re-save state
-          // between the wipe and this run.
           if (request.clearState) await clearWarnState()
           return runEvaluation(
             windows,
@@ -796,7 +1577,7 @@ export default Plugin.define({
       try {
         await rpcRegistration.events.emit("updated", next as never)
       } catch {
-        // The TUI may not be attached; updates are best-effort.
+        // Best-effort.
       }
     }
 
@@ -804,9 +1585,169 @@ export default Plugin.define({
       try {
         await rpcRegistration.events.emit("warning", payload as never)
       } catch {
-        // The TUI may not be attached; warning events are best-effort.
+        // Best-effort.
       }
     }
+
+    emitHubUpdated = async (next) => {
+      try {
+        await rpcRegistration.events.emit("hubUpdated", next as never)
+      } catch {
+        // Best-effort.
+      }
+    }
+
+    /* ---------------- agent tools ---------------------------------------- */
+
+    await ctx.tool.transform((tool) => {
+      tool.add({
+        name: "zai_usage",
+        description:
+          "Read the current Z.AI GLM Coding Plan quota for this location: every window (5h, weekly, MCP) with the percent used and left, its reset time, the plan level, how old the reading is and whether peak pricing applies. Use it before starting large or long tasks, or when deciding whether to pause until a reset. The answer is cached for up to a minute unless force is true.",
+        input: {
+          type: "object",
+          properties: {
+            force: { type: "boolean", description: "Fetch a fresh reading instead of the cached one. Default false." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: unknown) => {
+          const force = (input as { force?: boolean } | undefined)?.force === true
+          const current = await getUsage(force)
+          return {
+            content: usageToolText(current),
+            metadata: { ok: current.ok, fetchedAt: current.fetchedAt, source: current.source ?? "", stale: current.stale === true },
+          }
+        },
+      })
+
+      tool.add({
+        name: "usage_snapshot",
+        description:
+          "Read a fresh Model Hub quota snapshot across all connected subscriptions (Z.AI Coding Plan, OpenCode Go, ChatGPT/Codex, Gemini): remaining 5h/rolling, weekly and monthly windows with ISO reset times, limited flags, pace, recent and sustainable burn rates, projected exhaustion and explicit unavailability. Unavailable or unmapped subscriptions are never assumed healthy. Use format: 'json' for the full machine-readable snapshot. force defaults to true so agents act on a fresh reading.",
+        input: {
+          type: "object",
+          properties: {
+            force: { type: "boolean", description: "Fetch fresh readings instead of the cached snapshot. Default true." },
+            format: { type: "string", enum: ["text", "json"], description: "Text summary (default) or the full JSON snapshot for Code Mode." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: unknown) => {
+          const request = (input ?? {}) as { force?: boolean; format?: string }
+          const force = request.force !== false
+          const current = await getHub(force)
+          return {
+            content: request.format === "json" ? JSON.stringify(current) : hubToolText(current),
+            metadata: {
+              ok: current.ok,
+              fetchedAt: current.fetchedAt,
+              stale: current.subscriptions.some((sub) => sub.stale),
+              format: request.format === "json" ? "json" : "text",
+            },
+          }
+        },
+      })
+
+      tool.add({
+        name: "model_catalog",
+        description:
+          "List the configured Model Hub models, their strengths, costs, variants and funding subscriptions, plus groups (cheap-strong, strong-thinking, 3d, quality) and per-agent ordered model/group preferences. Validated against the live OpenCode model catalog when available; never assumes an unmapped or unavailable subscription is healthy.",
+        input: {
+          type: "object",
+          properties: {
+            provider: { type: "string", description: "Filter to one providerID, e.g. opencode-go." },
+            group: { type: "string", description: "Filter to one configured group name." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: unknown) => {
+          const request = (input ?? {}) as { provider?: string; group?: string }
+          const state = await loadRoutingConfig()
+          if (!state.config) {
+            return {
+              content: `Model routing config unavailable: ${state.errors.join("; ") || "unknown error"}. Advisory routing disabled; use explicit model overrides.`,
+              metadata: { ok: false, path: state.path, errors: state.errors },
+            }
+          }
+          const hub = await getHub(false)
+          const filterWarnings: string[] = []
+          if (request.group && !(request.group in state.config.groups)) filterWarnings.push(`group "${request.group}" is not in the routing config`)
+          if (request.provider && !Object.keys(state.config.models).some((ref) => ref.startsWith(`${request.provider}/`))) {
+            filterWarnings.push(`provider "${request.provider}" has no configured models`)
+          }
+          const text = modelCatalogText(state.config, hub, state.catalog, Date.now(), request)
+          const validation = [...state.errors, ...state.warnings, ...filterWarnings]
+          return {
+            content: validation.length > 0 ? `${text}\nValidation: ${validation.join("; ")}` : text,
+            metadata: { ok: true, path: state.path, warnings: state.warnings, errors: state.errors, filterWarnings },
+          }
+        },
+      })
+
+      tool.add({
+        name: "model_recommendations",
+        description:
+          "Get advisory ordered model recommendations for an agent and task from the Model Hub routing config and fresh quota snapshot. Inputs: agent (explore/general/review/orchestrator), capability, complexity (simple/moderate/complex/quality), priority (cheap/balanced/quality), group, model. Returns reasons, alternatives, discouraged models with reasons and the ranking guidance. Advisory only — manual model overrides always win, and no unmapped or failed subscription is assumed healthy.",
+        input: {
+          type: "object",
+          properties: {
+            agent: { type: "string", description: "Agent name, e.g. explore, general, review, orchestrator." },
+            capability: { type: "string", description: "Task capability such as review, implementation, investigation, 3d, planning." },
+            complexity: { type: "string", description: "simple, moderate, complex or quality." },
+            priority: { type: "string", description: "cheap, balanced or quality." },
+            group: { type: "string", description: "Configured group such as cheap-strong, strong-thinking, 3d, quality." },
+            model: { type: "string", description: "Specific model ref to evaluate." },
+            force: { type: "boolean", description: "Fetch a fresh quota snapshot before recommending. Default true." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: unknown) => {
+          const request = (input ?? {}) as {
+            agent?: string
+            capability?: string
+            complexity?: string
+            priority?: string
+            group?: string
+            model?: string
+            force?: boolean
+          }
+          const state = await loadRoutingConfig()
+          if (!state.config) {
+            return {
+              content: `Model routing config unavailable: ${state.errors.join("; ") || "unknown error"}. Advisory routing disabled; use explicit model overrides.`,
+              metadata: { ok: false, path: state.path, errors: state.errors },
+            }
+          }
+          const force = request.force !== false
+          const hub = await getHub(force)
+          const result = recommend(
+            {
+              agent: request.agent,
+              capability: request.capability,
+              complexity: request.complexity,
+              priority: request.priority,
+              group: request.group,
+              model: request.model,
+            },
+            state.config,
+            hub,
+            state.catalog,
+          )
+          return {
+            content: recommendationText(result),
+            metadata: {
+              ok: true,
+              advisoryOnly: true,
+              fetchedAt: result.fetchedAt,
+              ordered: result.ordered.map((item) => item.model),
+              discouraged: result.discouraged.map((item) => item.model),
+              warnings: result.warnings,
+            },
+          }
+        },
+      })
+    })
 
     return () => {
       eventController.abort()

@@ -47,6 +47,14 @@ jobs:
           test -f /tmp/pkg/package/README.md
           test -f /tmp/pkg/package/LICENSE
           test -f /tmp/pkg/package/usage.ts
+          test -f /tmp/pkg/package/gui/plugin.toml
+          test -f /tmp/pkg/package/gui/init.js
+      # The Desktop part's manifest must pass its schema, the package must ship everything its
+      # window reads, and the built entry must load the way OpenCode Desktop's window loads it
+      # (the script's header says how). The check needs Bun for its TOML parser.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Smoke test the Desktop part
+        run: bun .github/scripts/smoke-gui.mjs /tmp/pkg/package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package

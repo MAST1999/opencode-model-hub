@@ -1,0 +1,15 @@
+#:schema ./plugin.schema.json
+# zai-usage — Desktop part (OpenCode Desktop 2.6 and later). The window half is
+# this folder: init.js, built from src/ by `bun run build:gui` (DECISIONS.md, D20).
+# plugin.schema.json is the manifest schema @opencode/plugin publishes (its copy in
+# node_modules is the one bun gui/check.mjs validates against when it is installed).
+id = "zai-usage"
+name = "Model Hub: Z.AI and Go usage"
+version = "0.1.0"
+# 1.15: Server.RpcAsync and its directory option, the newest calls the half makes.
+# ctx.options is read with a fallback, since it arrived in 1.20.
+contract = "1.15"
+# The window reads its own server part's RPC, and the app lets a plugin call a
+# plugin RPC only under server-write. So the enable card names it (README, Desktop).
+capabilities = ["server-write"]
+description = "Model Hub quota rings for Z.AI Coding Plan, OpenCode Go and authorized integrations, with all-subscription details on click and quota warnings."

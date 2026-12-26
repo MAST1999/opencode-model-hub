@@ -1,8 +1,17 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import { ZaiUsageRpc, type UsageSnapshot, type UsageWindow } from "./rpc.js"
-import { formatAge, formatBar, formatReset, peakStatus, remainingTone } from "./usage.js"
+import { ZaiUsageRpc, type HubSnapshot, type UsageSnapshot, type UsageWindow } from "./rpc.js"
+import { hubCards, hubHeaderText, hubPillText, toneColor as hubToneColor, unavailableLines, type DisplayCard } from "./hubFormat.js"
+import {
+  formatAge,
+  formatBar,
+  formatReset,
+  matchesWidgetProvider,
+  peakStatus,
+  remainingTone,
+  widgetProviderIDs,
+} from "./usage.js"
 
 /**
  * zai-usage — TUI part.
@@ -14,7 +23,6 @@ import { formatAge, formatBar, formatReset, peakStatus, remainingTone } from "./
  * click.
  */
 
-const DEFAULT_PROVIDER_IDS = ["zai-coding-plan", "zhipuai-coding-plan"]
 const PERIODIC_REFRESH_MS = 5 * 60_000
 const CLOCK_TICK_MS = 30_000
 const LABEL_WIDTH = 6
@@ -23,6 +31,12 @@ const BAR_CELLS = 9
 type WidgetState = {
   snapshot: UsageSnapshot | null
   refreshing: boolean
+}
+
+type HubState = {
+  snapshot: HubSnapshot | null
+  refreshing: boolean
+  hovered: string | null
 }
 
 function formatPercent(value: number): string {
@@ -51,14 +65,11 @@ export default Plugin.define({
     const [state, updateState] = context.storage.memory("state", {
       initial: { snapshot: null as UsageSnapshot | null, refreshing: false } as WidgetState,
     })
+    const [hubState, updateHubState] = context.storage.memory("hubState", {
+      initial: { snapshot: null as HubSnapshot | null, refreshing: false, hovered: null } as HubState,
+    })
 
-    const rawProviderIDs = context.options.providerIDs
-    const providerIDs = (
-      Array.isArray(rawProviderIDs)
-        ? rawProviderIDs.filter((item): item is string => typeof item === "string" && item.trim() !== "").map((item) => item.trim().toLowerCase())
-        : []
-    )
-    const matchProviderIDs = providerIDs.length > 0 ? providerIDs : DEFAULT_PROVIDER_IDS
+    const matchProviderIDs = widgetProviderIDs(context.options.providerIDs)
 
     /* ---------------- data ------------------------------------------------ */
 
@@ -87,9 +98,45 @@ export default Plugin.define({
       }
     }
 
+    // Exponential client backoff on RPC errors (30s → 15min); dedups auto,
+    // forced, post-turn and reset triggers into one guard.
+    let hubFailures = 0
+    let hubNextRetryAt = 0
+    async function refreshHub(force: boolean): Promise<void> {
+      const started = Date.now()
+      if (started < hubNextRetryAt) return
+      updateHubState((draft) => {
+        draft.refreshing = true
+      })
+      try {
+        const result = (await rpc.getHub({ force })) as HubSnapshot
+        hubFailures = 0
+        hubNextRetryAt = 0
+        updateHubState((draft) => {
+          draft.snapshot = result
+          draft.refreshing = false
+        })
+      } catch (error) {
+        hubFailures += 1
+        hubNextRetryAt = started + Math.min(15 * 60_000, 30_000 * Math.pow(2, hubFailures - 1))
+        updateHubState((draft) => {
+          draft.refreshing = false
+          if (draft.snapshot !== null) return
+          draft.snapshot = { ok: false, subscriptions: [], fetchedAt: 0 }
+        })
+      }
+    }
+
     const offUpdated = rpc.events.on("updated", ({ data }) => {
       updateState((draft) => {
         draft.snapshot = data as UsageSnapshot
+        draft.refreshing = false
+      })
+    })
+
+    const offHubUpdated = rpc.events.on("hubUpdated", ({ data }) => {
+      updateHubState((draft) => {
+        draft.snapshot = data as HubSnapshot
         draft.refreshing = false
       })
     })
@@ -111,12 +158,7 @@ export default Plugin.define({
       const plugin = usePlugin()
 
       /** Reactive: re-evaluates when the selected model changes. */
-      const active = createMemo(() => {
-        const current = plugin.ui.model.current()
-        if (current === undefined) return false
-        const id = current.providerID.toLowerCase()
-        return matchProviderIDs.includes(id) || id.includes("zai-coding") || id.includes("zhipu")
-      })
+      const active = createMemo(() => matchesWidgetProvider(plugin.ui.model.current()?.providerID, matchProviderIDs))
 
       // Fetch as soon as the widget becomes relevant (and after a reload).
       createEffect(() => {
@@ -218,6 +260,117 @@ export default Plugin.define({
       render: () => <UsageWidget />,
     })
 
+    /* ---------------- Model Hub dashboard ------------------------------- */
+
+    function HubWidget() {
+      const plugin = usePlugin()
+      const [clockTick, setClockTick] = createSignal(Date.now())
+
+      createEffect(() => {
+        void refreshHub(false)
+      })
+      createEffect(() => {
+        const timer = setInterval(() => void refreshHub(false), PERIODIC_REFRESH_MS)
+        const ticker = setInterval(() => setClockTick(Date.now()), CLOCK_TICK_MS)
+        onCleanup(() => {
+          clearInterval(timer)
+          clearInterval(ticker)
+        })
+      })
+
+      const header = createMemo(() => {
+        void clockTick()
+        return hubHeaderText(hubState.snapshot, Date.now())
+      })
+      const cards = createMemo(() => {
+        void clockTick()
+        return hubCards(hubState.snapshot, Date.now())
+      })
+      const muted = createMemo(() => {
+        void clockTick()
+        return unavailableLines(hubState.snapshot)
+      })
+      const hoveredLines = createMemo(() => {
+        const id = hubState.hovered
+        const detail = cards().find((row) => row.id === id)?.hover ?? ""
+        return detail ? detail.split("\n") : []
+      })
+      const toneColor = (tone: "success" | "warning" | "danger") => {
+        const color = hubToneColor(tone)
+        const theme = plugin.theme as Record<string, unknown> & { text: { base: unknown } }
+        return typeof theme[color] === "string" ? (theme[color] as string) : plugin.theme.text.base
+      }
+      const monthlyColor = (card: DisplayCard) => {
+        const color = hubToneColor(card.monthlyTone)
+        const theme = plugin.theme as Record<string, unknown> & { text: { base: unknown } }
+        return typeof theme[color] === "string" ? (theme[color] as string) : plugin.theme.text.base
+      }
+
+      return (
+        <box flexDirection="column" width="100%">
+          <text fg={plugin.theme.text.base} wrapMode="none" truncate>
+            {header()}
+          </text>
+          <For each={cards()}>
+            {(card) => (
+              <box
+                flexDirection="column"
+                onMouseOver={(event) => {
+                  event.stopPropagation()
+                  updateHubState((draft) => {
+                    draft.hovered = card.id
+                  })
+                }}
+                onMouseOut={(event) => {
+                  event.stopPropagation()
+                  updateHubState((draft) => {
+                    if (draft.hovered === card.id) draft.hovered = null
+                  })
+                }}
+                onMouseUp={(event) => {
+                  event.stopPropagation()
+                  void refreshHub(true)
+                }}
+              >
+                <text fg={toneColor(card.tone)} wrapMode="none" truncate>
+                  {`${card.rings}  ${card.stale ? card.ageText : card.name}`}
+                </text>
+                <text fg={plugin.theme.text.muted} wrapMode="none" truncate>
+                  {`Weekly ${card.weeklyRemaining === null ? "—" : `${Math.round(card.weeklyRemaining)}%`} · ${card.weeklyCue}`}
+                </text>
+                <text fg={plugin.theme.text.muted} wrapMode="none" truncate>
+                  {`${card.shortLabel} ${card.shortRemaining === null ? "—" : `${Math.round(card.shortRemaining)}%`} · ${card.shortCue}`}
+                </text>
+                <Show when={card.monthlyShort !== null}>
+                  <text fg={monthlyColor(card)} wrapMode="none" truncate>
+                    {card.monthlyShort!}
+                  </text>
+                </Show>
+              </box>
+            )}
+          </For>
+          <For each={muted()}>
+            {(line) => (
+              <text fg={plugin.theme.text.faint} wrapMode="none" truncate>
+                {line.text}
+              </text>
+            )}
+          </For>
+          <For each={hoveredLines()}>
+            {(line) => (
+              <text fg={plugin.theme.text.faint} wrapMode="word">
+                {line}
+              </text>
+            )}
+          </For>
+        </box>
+      )
+    }
+
+    const removeHubWidget = context.ui.slot({
+      append: "sidebar.footer",
+      render: () => <HubWidget />,
+    })
     /* ---------------- commands -------------------------------------------- */
 
     context.keymap.layer(() => ({
@@ -239,6 +392,30 @@ export default Plugin.define({
             })
           },
         },
+        {
+          // Host owns /usage; this command avoids the collision and is bound
+          // for keyboard access as well as the palette.
+          id: "model-hub.dashboard",
+          title: "Model Hub: dashboard",
+          group: "Model Hub",
+          bind: "ctrl+alt+u",
+          palette: true,
+          slash: { name: "model-hub" },
+          run: async () => {
+            const cooldown = Math.ceil(Math.max(0, hubNextRetryAt - Date.now()) / 1000)
+            if (cooldown > 0) {
+              context.ui.toast.show({ title: "Model Hub", message: `Try again in ${cooldown}s`, variant: "warning" })
+              return
+            }
+            await refreshHub(true)
+            const current = hubState.snapshot
+            context.ui.toast.show({
+              title: "Model Hub",
+              message: current === null ? "Loading usage…" : hubPillText(current, Date.now()),
+              variant: current?.ok === true ? "success" : "warning",
+            })
+          },
+        },
       ],
     }))
 
@@ -246,8 +423,10 @@ export default Plugin.define({
 
     return () => {
       offUpdated()
+      offHubUpdated()
       offWarning()
       removeWidget()
+      removeHubWidget()
     }
   },
 })
