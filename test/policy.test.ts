@@ -352,7 +352,7 @@ describe("OpenCode config policies and conflict handling", () => {
     await mkdir(nested, { recursive: true })
     await writeFile(join(globalDir, "opencode.jsonc"), JSON.stringify({ policies: [{ action: "provider.use", resource: "openai", effect: "deny" }] }))
     await writeFile(join(root, "repo", "opencode.jsonc"), JSON.stringify({ policies: [{ action: "provider.use", resource: "openai", effect: "allow" }] }))
-    const opts = { homeDir: home, systemDir: join(root, "no-system") }
+    const opts = { homeDir: home, xdgConfigHome: "", systemDir: join(root, "no-system") }
     const loaded = await loadOpenCodePolicyFromFiles(nested, opts)
     expect(loaded.files).toContain(join(globalDir, "opencode.jsonc"))
     expect(loaded.files).toContain(join(root, "repo", "opencode.jsonc"))
