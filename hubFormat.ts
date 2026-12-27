@@ -4,10 +4,12 @@ import {
   paceMarker,
   ringGlyph,
   ringWindows,
-  type HubSnapshot,
+  subscriptionsForModel,
+  type ModelIdentity,
+  type ModelSubscriptionOptions,
   type Pace,
-} from "./hub.js"
-import type { HubWindow, SubscriptionSnapshot } from "./rpc.js"
+} from "./hubDisplay.js"
+import type { HubSnapshot, HubWindow, PeakSummary, SubscriptionSnapshot } from "./rpc.js"
 import { formatAge } from "./usage.js"
 
 /**
@@ -26,6 +28,15 @@ export type DisplayCard = {
   /** False when the source did not report that window (never a real 0%). */
   weeklyPresent: boolean
   shortPresent: boolean
+  /** True when the weekly window is reported at zero remaining or hard-limited. */
+  weeklyExhausted: boolean
+  /** True when the 5h window exists but is hidden because the weekly window is exhausted. */
+  shortSuppressed: boolean
+  /** True when the 5h window should be shown (present and not suppressed). */
+  shortVisible: boolean
+  /** Why the 5h value/ring is absent: suppressed by exhausted weekly, or genuinely not reported. */
+  shortHiddenReason: "suppressed" | "unavailable" | null
+  weeklyLabel: string
   shortLabel: string
   /** Single-word pace cue, paired with tone rather than color alone. */
   weeklyCue: string
@@ -46,6 +57,10 @@ export type DisplayCard = {
   /** Hover text: countdowns, plain pace and concise rate/projection notes. */
   hover: string
   tone: Tone
+  /** Compact peak cue, e.g. "peak" or "peak soon"; empty when none applies. */
+  peakBadge: string
+  /** Whether the current peak status applies to all models for this subscription. */
+  peakSummary?: PeakSummary
 }
 
 export type UnavailableLine = { text: string; tooltip: string }
@@ -130,13 +145,53 @@ function rateHoverLine(window: HubWindow, now: number): string | null {
   return parts.length > 0 ? parts.join(" · ") : null
 }
 
+/** Compact peak badge for dashboard labels; unknown schedules stay unlabelled. */
+export function peakBadge(peak: PeakSummary | undefined): string {
+  if (!peak) return ""
+  if (peak.status === "peak") return "peak"
+  if (peak.status === "near-peak") return "peak soon"
+  if (peak.status === "mixed") return "peak varies"
+  return ""
+}
+
+/** Concise peak hover lines; unknown is explicitly not called off-peak. */
+function peakHoverLines(sub: SubscriptionSnapshot): string[] {
+  const peak = sub.peak
+  if (!peak) return []
+  const lines: string[] = []
+  if (peak.status === "mixed") {
+    lines.push("Peak: varies by model")
+    for (const model of peak.models) {
+      const next = model.nextChangeInMinutes !== null ? ` · next change in ${model.nextChangeInMinutes}m` : ""
+      lines.push(`${model.model.split("/").pop()}: ${model.phase === "unknown" ? "no confirmed schedule" : model.label}${next}`)
+    }
+    return lines
+  }
+  const next = peak.nextChangeInMinutes !== null ? ` · next change in ${peak.nextChangeInMinutes}m` : ""
+  lines.push(`Peak: ${peak.status === "unknown" ? "no confirmed schedule (not assumed off-peak)" : peak.label}${next}`)
+  if (peak.status === "peak" || peak.status === "near-peak") lines.push(peak.advice)
+  return lines
+}
+
 /** Hover details: countdowns, plain pace and concise rates; no ISO or tool text. */
 export function hoverDetail(sub: SubscriptionSnapshot, now: number): string {
   const lines = [sub.name]
+  const { outer, inner } = ringWindows(sub.windows)
+  const weeklyExhausted = outer !== null && (outer.limited || outer.remainingPercent <= 0)
+  const shortSuppressed = inner !== null && weeklyExhausted
   for (const window of sub.windows) {
     if (window.displayOnly || window.kind === "mcp" || (sub.id === "zai" && window.id === "monthly")) continue
-    lines.push(`${window.label || window.id} ${pct(window.limited ? 0 : window.remainingPercent)} · ${countdown(window.resetAt, now)} · ${paceWords(window.pace)}`)
+    if (shortSuppressed && inner !== null && window.id === inner.id && window.kind === inner.kind) continue
+    const effective = window.effectiveRemainingPercent
+    const suffix =
+      effective !== undefined && effective !== null && window.peakMultiplier !== null && window.peakMultiplier !== undefined && window.peakMultiplier > 1
+        ? ` · effective ${Math.round(effective)}% at ${window.peakMultiplier}× burn`
+        : ""
+    const pace = weeklyExhausted && outer !== null && window.id === outer.id && window.kind === outer.kind ? "limited" : window.pace
+    lines.push(`${window.label || window.id} ${pct(window.limited ? 0 : window.remainingPercent)} · ${countdown(window.resetAt, now)} · ${paceWords(pace)}${suffix}`)
   }
+  if (shortSuppressed) lines.push("5h hidden while weekly is exhausted")
+  lines.push(...peakHoverLines(sub))
   const binding = sub.windows.filter((w) => !w.displayOnly && w.kind === "coding").sort((a, b) => a.remainingPercent - b.remainingPercent)[0]
   if (binding) {
     const rates = rateHoverLine(binding, now)
@@ -155,6 +210,23 @@ function cardFor(sub: SubscriptionSnapshot, now: number): DisplayCard | null {
   if (!outer && !inner) return null
   const weeklyRemaining = outer ? (outer.limited ? 0 : outer.remainingPercent) : 0
   const shortRemaining = inner ? (inner.limited ? 0 : inner.remainingPercent) : 0
+  const weeklyExhausted = outer !== null && (outer.limited || outer.remainingPercent <= 0)
+  const shortSuppressed = inner !== null && weeklyExhausted
+  const shortVisible = inner !== null && !weeklyExhausted
+  const shortHiddenReason: DisplayCard["shortHiddenReason"] = shortVisible ? null : shortSuppressed ? "suppressed" : "unavailable"
+  const weeklyPace: Pace = weeklyExhausted ? "limited" : outer?.pace ?? "unknown"
+  const weeklyGlyph = outer ? ringGlyph(weeklyRemaining) : "·"
+  const shortGlyph = inner ? ringGlyph(shortRemaining) : "·"
+  const rings =
+    outer && inner && shortVisible
+      ? `${weeklyGlyph}${shortGlyph}${paceMarker(inner.pace)}`
+      : outer && shortSuppressed
+        ? `${weeklyGlyph}${paceMarker(weeklyPace)}`
+        : outer && !inner
+          ? `${weeklyGlyph}·${paceMarker(weeklyPace)}`
+          : !outer && inner
+            ? `·${shortGlyph}${paceMarker(inner.pace)}`
+            : `${weeklyGlyph}${shortGlyph}${paceMarker(inner?.pace ?? outer?.pace ?? "unknown")}`
   const monthly = sub.windows.find((window) => window.id === "monthly" && !window.displayOnly)
   const monthlyTone = toneFor(monthly ? (monthly.limited ? 0 : monthly.remainingPercent) : null, monthly?.limited === true)
   return {
@@ -164,12 +236,17 @@ function cardFor(sub: SubscriptionSnapshot, now: number): DisplayCard | null {
     shortRemaining,
     weeklyPresent: outer !== null,
     shortPresent: inner !== null,
+    weeklyExhausted,
+    shortSuppressed,
+    shortVisible,
+    shortHiddenReason,
+    weeklyLabel: outer?.label || "Weekly",
     shortLabel: inner?.label || "5h",
-    weeklyCue: outer ? paceCue(outer.pace) : "—",
+    weeklyCue: outer ? paceCue(weeklyPace) : "—",
     shortCue: inner ? paceCue(inner.pace) : "—",
-    weeklyPace: outer?.pace ?? "unknown",
+    weeklyPace,
     shortPace: inner?.pace ?? "unknown",
-    rings: `${outer && weeklyRemaining !== null ? ringGlyph(weeklyRemaining) : "·"}${inner && shortRemaining !== null ? ringGlyph(shortRemaining) : "·"}${paceMarker(inner?.pace ?? outer?.pace ?? "unknown")}`,
+    rings,
     monthlyShort: monthly && sub.id === "go" ? `Monthly ${pct(monthly.limited ? 0 : monthly.remainingPercent)}` : null,
     monthlyRemaining: monthly && sub.id === "go" ? (monthly.limited ? 0 : monthly.remainingPercent) : null,
     monthlyTone,
@@ -177,15 +254,20 @@ function cardFor(sub: SubscriptionSnapshot, now: number): DisplayCard | null {
     partial: !hasRequiredWindows(sub),
     ageText: sub.stale ? `${formatAge(sub.fetchedAt, now)} · last reading` : "",
     hover: hoverDetail(sub, now),
-    tone: toneFor(Math.min(outer ? weeklyRemaining : 100, inner ? shortRemaining : 100), outer?.limited === true || inner?.limited === true),
+    tone: toneFor(
+      Math.min(outer ? weeklyRemaining : 100, shortVisible && inner ? shortRemaining : 100),
+      weeklyExhausted || outer?.limited === true || (shortVisible && inner?.limited === true),
+    ),
+    peakBadge: peakBadge(sub.peak),
+    ...(sub.peak ? { peakSummary: sub.peak } : {}),
   }
 }
 
-/** Last good cards (including stale) get rings; Z.AI and Go lead. */
+/** Last good cards (including stale) get rings; Z.AI, Go, GPT and Claude. */
 export function hubCards(snapshot: HubSnapshot | null, now: number): DisplayCard[] {
   if (!snapshot) return []
   const cards: DisplayCard[] = []
-  for (const id of ["zai", "go", "gpt"]) {
+  for (const id of ["zai", "go", "gpt", "claude"]) {
     const sub = snapshot.subscriptions.find((candidate) => candidate.id === id)
     const card = sub ? cardFor(sub, now) : null
     if (card) cards.push(card)
@@ -198,9 +280,9 @@ export function unavailableLines(snapshot: HubSnapshot | null): UnavailableLine[
   if (!snapshot) return []
   const lines: UnavailableLine[] = []
   for (const sub of snapshot.subscriptions) {
-    if (sub.id !== "gpt" && sub.id !== "zai" && sub.id !== "go") continue
+    if (sub.id !== "gpt" && sub.id !== "zai" && sub.id !== "go" && sub.id !== "claude") continue
     if (sub.status === "ok" && (ringWindows(sub.windows).outer || ringWindows(sub.windows).inner)) continue
-    const transient = /temporarily/.test(sub.error ?? "")
+    const transient = /temporarily|stale/.test(sub.error ?? "")
     const suffix = transient ? "temporarily unavailable" : "unavailable"
     if (sub.id === "gpt") {
       lines.push({
@@ -208,6 +290,13 @@ export function unavailableLines(snapshot: HubSnapshot | null): UnavailableLine[
         tooltip: transient
           ? "Could not load ChatGPT / Codex quota right now; try again after the cooldown"
           : "Check that Codex CLI is installed and signed in with ChatGPT",
+      })
+    } else if (sub.id === "claude") {
+      lines.push({
+        text: `Claude quota ${suffix}`,
+        tooltip: transient
+          ? "Claude Code statusLine reading is stale or unavailable; Claude models fall back to explicit unknown quota"
+          : "Enable claudeUsage for this folder and configure the opt-in Claude Code statusLine bridge",
       })
     } else {
       lines.push({
@@ -230,6 +319,11 @@ export function hubHeaderText(snapshot: HubSnapshot | null, now: number): string
   return `Model Hub · ${formatAge(newest, now)}${suffix}`
 }
 
+/** Short subscription label shared by compact views. */
+export function cardShortName(card: DisplayCard): string {
+  return card.id === "zai" ? "Z.AI" : card.id === "go" ? "Go" : card.id === "gpt" ? "GPT" : card.id === "claude" ? "Claude" : card.name
+}
+
 /** Compact header/pill summary, no raw backend text. */
 export function hubPillText(snapshot: HubSnapshot | null, now: number): string {
   if (snapshot === null) return "Loading…"
@@ -237,15 +331,99 @@ export function hubPillText(snapshot: HubSnapshot | null, now: number): string {
   if (cards.length === 0) return "Quota unavailable"
   return cards
     .map((card) => {
-      const short = card.name === "Z.AI Coding Plan" ? "Z.AI" : card.name === "OpenCode Go" ? "Go" : "GPT"
+      const short = cardShortName(card)
       const values = [
         card.weeklyPresent ? card.weeklyRemaining : null,
-        card.shortPresent ? card.shortRemaining : null,
+        card.shortVisible ? card.shortRemaining : null,
         card.monthlyRemaining,
       ].filter((value): value is number => value !== null)
-      return `${short} ${Math.round(Math.min(...values, 100))}%`
+      return `${short} ${Math.round(Math.min(...values, 100))}%${card.peakBadge ? ` (${card.peakBadge})` : ""}`
     })
     .join(" · ")
+}
+
+export type FocusReason = "focused" | "loading" | "unmapped" | "excluded" | "unavailable" | "no-reading"
+
+export type HubFocus = {
+  reason: FocusReason
+  card: DisplayCard | null
+  /** Subscriptions mapped to the active model, in priority order. */
+  subscriptionIDs: string[]
+  neutral: boolean
+}
+
+/** Why the indicator is neutral; plain wording, never a different family's numbers. */
+export function neutralReasonText(reason: FocusReason): string {
+  switch (reason) {
+    case "loading":
+      return "loading usage…"
+    case "excluded":
+      return "current model subscription excluded by policy"
+    case "unavailable":
+      return "current model quota unavailable"
+    case "no-reading":
+      return "no quota window for current model"
+    default:
+      return "no subscription mapped to current model"
+  }
+}
+
+/**
+ * Pick the subscription card for the active chat model. Only mapped
+ * subscriptions are considered; an unmapped/excluded/unreadable model gets a
+ * neutral Model Hub focus, never another subscription to fill the gap.
+ */
+export function hubFocus(
+  snapshot: HubSnapshot | null,
+  now: number,
+  model: ModelIdentity | null | undefined,
+  options: ModelSubscriptionOptions = {},
+): HubFocus {
+  const subscriptionIDs = subscriptionsForModel(model, options)
+  if (subscriptionIDs.length === 0) {
+    return { reason: "unmapped", card: null, subscriptionIDs, neutral: true }
+  }
+  if (snapshot === null) {
+    return { reason: "loading", card: null, subscriptionIDs, neutral: true }
+  }
+  const cards = hubCards(snapshot, now)
+  for (const id of subscriptionIDs) {
+    const card = cards.find((candidate) => candidate.id === id)
+    if (card) return { reason: "focused", card, subscriptionIDs, neutral: false }
+  }
+  let excluded = false
+  let readable = false
+  for (const id of subscriptionIDs) {
+    const sub = snapshot.subscriptions.find((candidate) => candidate.id === id)
+    if (!sub) continue
+    if (/excluded/i.test(sub.error ?? "")) excluded = true
+    if (sub.status === "ok" && (sub.windows ?? []).length > 0) readable = true
+  }
+  const reason: FocusReason = excluded ? "excluded" : readable ? "no-reading" : "unavailable"
+  return { reason, card: null, subscriptionIDs, neutral: true }
+}
+
+/** The tightest usable visible window of a card, e.g. "Weekly 0%" or "5h 51%". */
+export function focusSummary(card: DisplayCard): string {
+  const candidates: Array<{ label: string; value: number }> = []
+  if (card.weeklyPresent) candidates.push({ label: card.weeklyLabel, value: card.weeklyRemaining })
+  if (card.shortVisible) candidates.push({ label: card.shortLabel, value: card.shortRemaining })
+  if (candidates.length === 0) {
+    return card.monthlyRemaining !== null ? `Monthly ${Math.round(card.monthlyRemaining)}%` : "quota unavailable"
+  }
+  const tightest = candidates.reduce((best, next) => (next.value < best.value ? next : best))
+  return `${tightest.label} ${Math.round(tightest.value)}%`
+}
+
+/** Compact pill text for the focused subscription only (never other families). */
+export function focusedPillText(card: DisplayCard): string {
+  const values = [
+    card.weeklyPresent ? card.weeklyRemaining : null,
+    card.shortVisible ? card.shortRemaining : null,
+    card.monthlyRemaining,
+  ].filter((value): value is number => value !== null)
+  const value = values.length > 0 ? Math.round(Math.min(...values, 100)) : 0
+  return `${cardShortName(card)} ${value}%${card.peakBadge ? ` (${card.peakBadge})` : ""}`
 }
 
 export type { HubWindow }

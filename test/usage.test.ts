@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { UsageWindow } from "../rpc.js"
+import { peakWindowLabel } from "../peak.js"
 import {
   DEFAULT_PROVIDER_IDS,
   RESET_SETTLE_MS,
@@ -17,6 +18,7 @@ import {
   normalizeResetTime,
   parseQuotaResponse,
   peakStatus,
+  DEFAULT_ZAI_PEAK_SCHEDULE,
   pendingReset,
   quotaErrorMessage,
   remainingTone,
@@ -275,9 +277,33 @@ describe("peak hours (Mon–Fri 14:00–18:00 SGT, fixed UTC+8)", () => {
     expect(peakStatus(Date.UTC(2026, 10, 29, 7, 0)).peak).toBe(false) // Sun 15:00 SGT
   })
 
-  test("labels carry the billing multiplier", () => {
-    expect(peakStatus(monday(6, 0)).label).toBe("peak 1×")
-    expect(peakStatus(monday(3, 0)).label).toBe("off-peak 0.5×")
+  test("labels carry the current credits-plan rates and times to change", () => {
+    const peak = peakStatus(monday(6, 0))
+    expect(peak.label).toBe("peak 2× off-peak (1× std)")
+    expect(peak.multiplier).toBe(2)
+    expect(peak.nextChangeInMinutes).toBe(240)
+    expect(peak.nextPhase).toBe("off-peak")
+    const off = peakStatus(monday(3, 0))
+    expect(off.label).toBe("off-peak (0.5× std)")
+    expect(off.multiplier).toBe(1)
+    expect(off.nextChangeInMinutes).toBe(180)
+    expect(off.nextPhase).toBe("peak")
+  })
+
+  test("near-peak warning window defaults to 30 minutes and is configurable", () => {
+    // 13:30 SGT = 05:30 UTC (30 minutes before 14:00 SGT)
+    const at30 = peakStatus(monday(5, 30))
+    expect(at30.phase).toBe("near-peak")
+    expect(at30.nearPeak).toBe(true)
+    expect(at30.label).toBe("peak in 30m (2×)")
+    expect(at30.advice).toContain("Peak starts in 30m")
+    const at31 = peakStatus(monday(5, 29))
+    expect(at31.phase).toBe("off-peak")
+    expect(at31.nearPeak).toBe(false)
+    const custom = peakStatus(monday(5, 40), { ...DEFAULT_ZAI_PEAK_SCHEDULE, nearPeakMinutes: 15 })
+    expect(custom.phase).toBe("off-peak")
+    const customNear = peakStatus(monday(5, 50), { ...DEFAULT_ZAI_PEAK_SCHEDULE, nearPeakMinutes: 15 })
+    expect(customNear.phase).toBe("near-peak")
   })
 })
 
@@ -462,7 +488,7 @@ describe("agent tool text", () => {
     )
     expect(text).toContain("max plan")
     expect(text).toContain("2m ago")
-    expect(text).toContain(peakStatus(NOW).label)
+    expect(text).toContain(peakWindowLabel(peakStatus(NOW)))
     expect(text).toContain("5h: 86% used, 14% left")
     expect(text).toContain("resets ")
     expect(text).toContain("MCP: 25% used, 75% left (3000 of 4000 left)")

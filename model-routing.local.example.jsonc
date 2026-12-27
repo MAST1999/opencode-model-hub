@@ -1,0 +1,59 @@
+{
+  // Folder-local Model Hub rules. Copy to <folder>/.opencode/model-routing.jsonc.
+  // Loaded for sessions whose working directory is in that folder or below it,
+  // layered over ~/.config/opencode/model-routing.jsonc (global first, folder
+  // rules override settings; restrictions only ever tighten).
+  //
+  // This example mirrors a work folder that must use only one provider
+  // (claude-agent) whose quota has no usage adapter. Native enforcement still
+  // comes from opencode.jsonc policies, e.g.:
+  //   "policies": [
+  //     { "action": "provider.use", "resource": "*", "effect": "deny" },
+  //     { "action": "provider.use", "resource": "claude-agent", "effect": "allow" }
+  //   ]
+  // A provider ID cannot pin which account a provider uses: claude-agent uses
+  // whichever Claude login is active, so choose the work login yourself.
+  "version": 1,
+  // Explicit opt-in to read the sanitized Claude Code statusLine quota state
+  // for this folder tree (only when the OpenCode provider policy also allows
+  // claude-agent). Requires the opt-in statusLine bridge configured in Claude
+  // Code; it is never installed or enabled automatically.
+  "claudeUsage": true,
+  "restrictions": {
+    // Hard allowlist for this folder tree: excluded providers/models are never
+    // recommended, and their subscriptions are never queried from this path.
+    "allowProviders": ["claude-agent"]
+    // Optional: "denyProviders", "allowModels" (provider/model), "denyModels" (provider/model or provider/model#variant)
+  },
+  "models": {
+    "claude-agent/opus#medium": {
+      // Optional Claude usage reading; if partial/stale/unavailable this model
+      // falls back to explicitly unknown quota (never assumed healthy).
+      "providerSubscriptions": ["claude"],
+      "quota": "unknown",
+      "cost": "premium",
+      "variants": ["low", "medium", "high", "xhigh", "max"],
+      "strengths": ["quality", "planning", "review", "implementation"],
+      "weaknesses": ["cheap-batch"],
+      "effort": "medium"
+    },
+    "claude-agent/haiku#medium": {
+      "providerSubscriptions": ["claude"],
+      "quota": "unknown",
+      "cost": "cheap",
+      "variants": ["low", "medium", "high", "xhigh", "max"],
+      "strengths": ["mechanical", "investigation"],
+      "weaknesses": ["deep-review"],
+      "effort": "medium"
+    }
+  },
+  "groups": {
+    "quality": ["claude-agent/opus#medium"]
+  },
+  "agents": {
+    "explore": { "models": ["claude-agent/haiku#medium"], "groups": [] },
+    "general": { "models": ["claude-agent/opus#medium", "claude-agent/haiku#medium"], "groups": [] },
+    "review": { "models": ["claude-agent/opus#medium"], "groups": [] },
+    "orchestrator": { "models": ["claude-agent/opus#medium"], "groups": [] }
+  }
+}

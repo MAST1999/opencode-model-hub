@@ -67,7 +67,9 @@ OpenCode Desktop 2.6 and later, D20, not yet released).
   output, never throws.
 - **D5 — refresh triggers:** every finished turn (+4s billing settle, 60s floor),
   5-min ticker while visible, click, forced RPC. Peak indicator: Mon–Fri
-  14:00–18:00 UTC+8, fixed offset, `peak 1×` / `off-peak 0.5×`. The Desktop
+  14:00–18:00 UTC+8, fixed offset. Reconciled by D35: the legacy widget shows
+  only the schedule-window label (peak hours / off-peak / peak in Nm); exact
+  per-model/per-plan multipliers live in Model Hub routing config. The Desktop
   part keeps the same triggers and adds one: a forced re-ask once a window's
   reset time has passed (D20).
 
@@ -800,9 +802,16 @@ author's own Desktop.
   `initialized` → `account/rateLimits/read`) via `gpt.ts`: fixed argv, no
   shell, bounded timeout/bytes, sanitized quota fields only (limitId,
   ordinaryUsageAllowed, usedPercent, windowDurationMins, resetsAt seconds),
-  never account IDs, paths, raw payloads or credential files. Partial/single
-  windows are shown honestly without fabricating the missing window and never
-  count as fully healthy for routing. Gemini remains unconfigured and reports
+  never account IDs, paths, raw payloads or credential files. The official
+  schema's explicit `ordinaryUsageAllowed: null` means unavailable and is
+  never inferred healthy from percentages; `false` is a valid blocked/limited
+  state, so reported windows are kept fresh and marked `limited` (zero
+  headroom) instead of discarding them as temporary unavailability and backing
+  off. Background polls pass `excludeResetCreditDetails: true` since reset
+  credits are ignored. Partial/single windows are shown honestly without
+  fabricating the missing window (codex 0.180 currently reports weekly in
+  `primary` with `secondary: null`) and never count as fully healthy for
+  routing. Gemini remains unconfigured and reports
   `fetchedAt: 0` with no automatic retries. Failed providers back off
   exponentially (30s doubling capped 15min, with the delay
   `min(15min, max(exponential, Retry-After))`); one ZAI retry state in
@@ -845,3 +854,290 @@ author's own Desktop.
   (session, provider, window, reset cycle) for active sessions, deduped in
   storage, never waking idle sessions and never automatically demoting or
   blocking a model. MCP and display-only windows never warn.
+- **D32 — folder routing layers, OpenCode policy intersection, explicit
+  unknown quota.** Decided 2026-12-26: load
+  `<folder>/.opencode/model-routing.jsonc` from every ancestor of the actual
+  request/session working directory (root -> leaf), layered over
+  `~/.config/opencode/model-routing.jsonc` (or the bundled example). Settings
+  merge deterministically (models shallow per ref, groups replace, agents
+  shallow per field); restrictions stack (allowlists intersect, denylists
+  union) and invalid restrictions or unreadable local rules fail closed. Per-
+  directory caches keyed by resolved directory and file fingerprint mean
+  sibling folders/sessions never share rules or hub snapshots; config edits
+  reload on the next call. Verified against OpenCode 2.6.7 schema/
+  `/api/config`: `provider.use` policies are last-match-wins within a file and
+  broader configuration overrides narrower (managed/system > Console > global
+  > direct outer>inner > `.opencode` outer>inner); `ctx.model.list()` and
+  `/api/model` already omit denied providers, while `/api/config` documents
+  expose policy metadata per location. The effective gate is the intersection
+  of native OpenCode policy (provider.use, legacy enabled/disabled providers,
+  disabled models, live catalog) and folder restrictions; a routing allowlist
+  can never broaden native policy. Explicitly requested blocked models return
+  no recommendation and no fallback; alternatives stay allowed. Subscription
+  adapters are skipped on paths whose policy excludes their provider (no ZAI,
+  Go, GPT or Gemini quota queries), with an explicit `excluded by effective
+  policy` unavailable entry. Models with no usage adapter can declare
+  `"quota": "unknown"`: usable when allowed, `headroom: null`, never assumed
+  healthy; unmapped models without it still never count as healthy. Gitec's
+  `.opencode/model-routing.jsonc` allows only `claude-agent` with unknown
+  quota, and its `opencode.jsonc` natively denies `*` then allows
+  `claude-agent`. Provider IDs do not bind accounts: the work Claude login is
+  still a user responsibility, and plugin restrictions remain advisory to
+  OpenCode's own policy enforcement.
+
+- **D33 — bundle a portable orchestrator agent, registered only when absent.**
+  Decided 2026-12-26: OpenCode 2.6.7's supported server API exposes
+  `ctx.agent.transform(editor)`; `editor.update(id, cb)` creates a missing
+  agent with `Agent.Info.default(id)` before running the callback and edits an
+  existing one otherwise. The plugin therefore checks `editor.get("orchestrator")`
+  inside the transform and returns without calling `update` when any global or
+  project agent file/config already defines that ID. Existing user overrides
+  stay untouched; no other agent is modified and no duplicate is created.
+  When absent, `orchestrator.ts` sets mode `subagent`, the portable prompt
+  derived from the author's markdown orchestrator, and appends only
+  `question:* deny` and `subagent:orchestrator deny` after the defaults. No
+  model, path, global file, credential or workspace state is hardcoded; the
+  prompt defers to workspace guidance/policies/tools/agents when present and
+  degrades gracefully when optional tools or agents are absent. Option
+  `orchestratorAgent: false` disables registration; cleanup disposes the
+  transform registration. Verified in an isolated HOME with no global agent
+  markdown: the plugin-only server registers exactly one `orchestrator` at
+  both a root workspace and a nested repo (mode subagent, no model, 5872-byte
+  portable system prompt, default permissions plus two denies); adding a
+  project `.opencode/agents/orchestrator.md` override in a sibling nested dir
+  preserved its custom prompt/description while the plugin skipped it. The
+  current server also preserves the author's global and Gitec orchestrator
+  files unchanged. Limit: registration happens wherever the server plugin
+  loads; other clients/environments need the package installed or their own
+  agent file. The provider ID/model choice still follows effective workspace
+  policy and is never forced by this agent.
+
+- **D34 — Claude usage via opt-in Claude Code statusLine bridge; policy-gated
+  and fallback-safe.** Decided 2026-12-26: Claude Code 2.1.357 exposes no
+  scriptable `claude usage` command (`/usage` is interactive; `-p` prompts are
+  billable and forbidden), so Model Hub uses the documented local `statusLine`
+  JSON contract: `rate_limits.five_hour` / `rate_limits.seven_day`
+  (`used_percentage`, `resets_at` epoch seconds). `claude.ts` +
+  `claude-statusline.ts` form a safe bridge: stdin is parsed in memory, only
+  those quota fields plus the bridge's wall-clock capture time are atomically
+  written (owner-only 0600) under
+  `$XDG_STATE_HOME/opencode/zai-usage/claude-usage.json` (default
+  `~/.local/state/opencode/zai-usage/claude-usage.json`); malformed/window-less
+  input never overwrites a previous reading; no credentials, keychain,
+  transcripts, paths, prompts, settings edits or logs. Existing statusLine
+  output is preserved only through explicit user configuration of
+  `--forward <command>` or `ZAI_USAGE_CLAUDE_STATUSLINE_FORWARD`; the bridge
+  never changes Claude settings and falls back to its compact
+  `Claude 5h … · 7d …` line if forwarding fails. Folder opt-in is separate:
+  routing config top-level `claudeUsage: true` (default false, merged per
+  layer) AND effective provider policy must allow `claude-agent`
+  (`policy.ts` maps subscription `claude` to `claude-agent` and denies it
+  otherwise). The reader is never touched for excluded/not-enabled folders or
+  siblings; hub caches/backoff are per directory and Claude has its own
+  `backoff.claude` state. Models can now keep `quota: "unknown"` while also
+  configuring `providerSubscriptions: ["claude"]`: a fresh healthy reading is
+  used (headroom known), partial/stale/unavailable readings fall back to
+  explicit unknown quota, and a fresh limited or fully exhausted window still
+  blocks. Reading freshness is 15 minutes; reset-past windows are discarded.
+  UI: Claude is a compact card/pill in TUI/Desktop with hover details and a
+  quiet unavailable/policy tooltip (Gemini still hidden). Gitec's local
+  routing file (metadata only) now sets `claudeUsage: true` and maps its
+  Claude models to `providerSubscriptions: ["claude"]` with unknown fallback.
+  Verified by unit/spawn tests (215 pass), typecheck, GUI rebuild/check,
+  package dry-run, and a live isolated plugin test with fake service/network
+  proving no quota fetches and no cross-sibling bleed; live real Claude Code
+  statusLine data was not exercised because that requires explicit user
+  opt-in in Claude settings and real subscription usage.
+
+- **D35 — per-model peak schedules, near-peak warnings and effective-rate
+  forecasts (reconciles D5).** Decided 2026-12-27: peak handling moved to
+  explicit routing config evaluated by `peak.ts`: top-level
+  `peak.nearPeakMinutes` (default 30) and optional `peak.providers` defaults,
+  plus per-model `peak` partial overrides (field-level merged across routing
+  layers; `false` disables). Schedules use IANA timezone, ISO weekdays,
+  local start/end and offPeakRate/peakRate against standard credit rate.
+  Missing/invalid model schedule is UNKNOWN and never treated as off-peak.
+  Verified official rules (retrieved 2026-12-27): Z.AI current credits plan
+  peaks Mon-Fri 14:00-18:00 Asia/Singapore (UTC+8), weekends off-peak all
+  day, off-peak 50% standard credit rate (peak 1x std => 2x off-peak burn)
+  for current models GLM-5.4/5.3/5.3-Flash with distinct per-model standard
+  multipliers; Z.AI notice (2026-07-30) gives legacy Plan V2/Team model rates
+  GLM-5.4 0.67x/2x (=2.99x), GLM-5.3 1x/3x (=3x), GLM-5.3-Flash 0.2x/0.6x
+  (=3x) and says legacy plans keep calculation until billing cycle changes;
+  GLM-5.3-Flash Nov 24 2026-Jan 31 2027 50% promo is temporary, not encoded
+  as peak. Official docs for OpenCode Go (rolling 5h/weekly Monday 00:00
+  UTC/monthly; no time-of-day rate), OpenAI ChatGPT/Codex (5h/weekly limits,
+  model/speed multipliers; no clock-time rate), Claude Code (5h/weekly limits;
+  dynamic capacity management, no fixed peak schedule), Gemini (daily/minute
+  quotas subject to high-demand availability, no fixed schedule) were checked;
+  all remain unknown (not off-peak) and unconfigured. Observed/metered
+  usedPercent/remainingPercent/recent/historical/baseline projection are never
+  re-charged. New derived fields: effectiveRemainingPercent =
+  remainingPercent / current multiplier (null unknown), peakMultiplier, and
+  piecewise peakAdjustedProjectedExhaustAt using the observed burn demand scaled
+  at future schedule boundaries until reset. Recommendation ranking penalizes
+  peak models (larger multiplier more penalty) so suitable eligible non-peak
+  models win, while explicit model requests, workspace restrictions and
+  limited/exhausted quotas are preserved; near-peak warns (deduped) without
+  re-ranking off-peak. Snapshot text/JSON, hub cards/hover/pill badges
+  (peak/peak soon/peak varies), model catalog and legacy zai_usage/legacy
+  widget labels (window-only status; no universal rate claim) surface status,
+  time to change, multiplier and advice. Mixed per-model schedules stay mixed
+  with per-model rows. Tests cover fake-clock boundaries incl weekdays/weekends,
+  DST IANA timezone, near-peak 30m/override, credits vs legacy per-model rates,
+  layer inheritance, effective capacity/piecewise forecasts, explicit/limited
+  overrides, Claude-only policy, unknown-not-offpeak, dedup, and UI/text/JSON.
+  Local routing config, published example, bundled orchestrator prompt,
+  global MODEL_BUDGET.md and active global orchestrator guidance updated with
+  the same rules; default assumption for local Z.AI config is the current
+  credits plan (legacy override snippet documented; plan type cannot be
+  auto-detected without account access).
+
+- **D36 — keep the Desktop window bundle free of `globalThis` and server-only
+  peak evaluation; restore Model Hub header.** Decided 2026-12-27 after the
+  Model Hub disappeared from the OpenCode Desktop session header following the
+  service restart. Reproduced with `opencode-desktop --plugin-dir
+  "$PWD/gui" --plugin-index` from the repository root in a scratch
+  HOME/XDG: `plugin zai-usage: ReferenceError: Unknown identifier
+  'globalThis'. at peak.ts (init.js:152:16)`. The peak feature had been merged
+  into `peak.ts` with `const IntlCtor = globalThis.Intl`, and `gui/init.js`
+  evaluates `peak.ts` at load through `usage.ts` / `view`; the Desktop Rune VM
+  has no `globalThis` (nor `Intl`), so the entire window half failed to load
+  and neither the legacy header item nor the Model Hub header registered.
+  Server-side tools and RPC were unaffected because the server has both
+  globals. Fix: `peak.ts` is again GUI-safe types/constants/labels plus the
+  fixed-offset helper (no `Intl.` and no `globalThis`); all IANA timezone
+  parsing/evaluation lives in server-only `peakEval.ts` (routing/hub/tests
+  import it; GUI modules import only `peak.ts`). `gui/check.mjs` now rejects
+  the literal `globalThis` alongside `Object.setPrototypeOf`,
+  `Object.preventExtensions` and `Intl.`, and `test/peak.test.ts` loads the
+  built `gui/init.js` in a Function sandbox with `globalThis` shadowed as
+  undefined and asserts the window half defines cleanly (red on the broken
+  bundle, green after rebuild). Verified: rebuilt `gui/init.js` has no
+  `globalThis`/`Intl.`; scratch `--plugin-index` reports `zai-usage 0.1.0
+  (contract 1.15, Dev, On)` with `zai-usage.usage` and `zai-usage.model-hub`
+  session.header slots and no error; tests, typecheck and check:gui pass. The
+  already-running Desktop window had loaded the broken bundle before the fix
+  and does not hot-reload without `--plugin-hot`; it needs the Settings >
+  Extensions > Plugins **Reload** action (or an approved app restart), with no
+  trust/settings changes made here.
+
+- **D37 — usage-first Model Hub guidance and removal of the legacy
+  `/zai-usage` UI command/alias.** Decided 2026-12-27: orchestrator/plugin
+  instructions now direct the main session to view `/model-hub` (or, for
+  agents, take a fresh `usage_snapshot` reading as the tool equivalent), then
+  use `model_recommendations`/`model_catalog` over the routing config to choose
+  suitable models from real current usage, task capabilities, effective
+  workspace policies and peak status. They explicitly forbid relying on stale
+  numbers from earlier rounds and keep explicit `model` overrides and
+  workspace restrictions (e.g. Claude-only workspaces) authoritative. Updated:
+  bundled `orchestrator.ts` prompt, repo AGENTS/README, local
+  `~/.config/opencode/AGENTS.md`, `agents/orchestrator.md`,
+  `MODEL_BUDGET.md`, and the `usage_snapshot`/`model_recommendations` tool
+  descriptions. Audit for an old separately installed zai-usage plugin found
+  none: the only plugin is the active local checkout (id `zai-usage`, package
+  `opencode-zai-usage-guard`), already the Model Hub implementation; no
+  duplicate directory, npm dependency, workspace config entry or plugin-list
+  entry exists. The only old surface was the legacy `/zai-usage` refresh
+  command/alias inside this plugin, so those command registrations were
+  removed from `tui.tsx` and `gui/src/setup.ts` (palette/slash), while the
+  active Model Hub, RPC/storage, `zai_usage` tool and legacy Z.AI widget
+  compatibility surface remain intact. GUI rebuilt and tests assert only the
+  `dashboard`/`model-hub` command remains.
+
+- **D38 — mandatory fresh-usage delegation, cheap implementation/strong
+  review, coordinator orchestrator and exhaustion-only dispatch guard.**
+  Decided 2026-12-27 after an orchestrator delegated to a Z.AI model despite
+  Z.AI weekly quota being fully exhausted (0% left; built-in explore/general/
+  review agent defaults were Z.AI models and an inherited/default model bypassed
+  guidance). Bundled `orchestrator.ts` (MAIN_GUIDANCE, HANDOFF_GUIDANCE,
+  ORCHESTRATOR_PROMPT/DESCRIPTION), repo/local AGENTS/README/MODEL_BUDGET,
+  local `~/.config/opencode/agents/orchestrator.md` and the routing configs now
+  require, before EVERY delegation or worker launch — single/small tasks,
+  parallel batches, retries, follow-ups, continuations, inherited/default
+  selections — a fresh `usage_snapshot` (or `/model-hub`) then
+  `model_recommendations` per intended agent/task and an explicit eligible
+  `model` when the recommendation differs from the default; never assign
+  exhausted/limited/missing/stale/incomplete/unavailable quotas (unknown is
+  not healthy); preserve explicit user choices, permissions and workspace
+  restrictions; no automatic switching. Guidance also makes implementation
+  prefer capable lower-cost models first (DeepSeek Flash, HY Flash, or an
+  eligible cheap Z.AI model such as GLM-5.3-Flash when healthy) with stronger
+  independent review (GPT Sol example when available/allowed), and makes the
+  orchestrator a cheap capable coordinator that delegates implementation/
+  research/review, consults a stronger eligible model only for genuinely
+  complicated multi-step work, and reserves strongest models for complex
+  precision, 3D and review. Routing scoring adds a generic cost-fit preference
+  for implementation/delegation/orchestrator roles (never provider priority),
+  low-effort fit for cheap implementation/delegation tasks, and example/local
+  preferences exempt explicit overrides; example/local routing configs add
+  cheap ZAI GLM-5.3-Flash#low and GPT Sol #medium/#high entries and reorder
+  general/review/orchestrator preferences. `model_routing_setup` now notes an
+  existing global config and requires an additive approved merge preserving
+  existing entries/comments/restrictions; starter includes valid
+  cheap-strong/general/review/orchestrator scaffolding. Supported pre-dispatch
+  enforcement investigated in OpenCode 2.6.7: session hooks are `Effect<void,
+  never>` (context/prompt/model.resolve have no rejection channel; model.resolve
+  is experimental and same-provider switch only), and Code Mode `agent()`/
+  `agent.start()` resolve models internally without tool hooks. The only
+  supported rejection point is `ctx.tool.hook("execute.before")` (Promise API
+  converts a thrown error to Tool.Error and fails that call alone). Implemented
+  `dispatchGuard.ts` + registration: only direct `subagent` tool calls; mirrors
+  SubagentTool resolve order (explicit > agent model > parent session; for
+  continuations explicit/agent-change > existing child model) using
+  `ctx.agent.list()` and `ctx.session.get()`; inspects fresh non-stale complete
+  mapped subscription readings and blocks only on an unexpired binding window
+  with `limited: true` or remainingPercent <= 0, ignoring display-only/MCP
+  windows, pace/projection-only warnings, stale/incomplete/unavailable/unknown
+  readings, expired resets and policy-excluded subscriptions; fail-open on
+  internal errors; never switches models; option `dispatchGuard: false`
+  disables; cleanup disposes. Limit: Code Mode `agent()`/`agent.start()` and
+  `llm()` are not covered by the guard and rely on guidance. Verified:
+  dispatch guard unit/plugin-hook tests with fake fetch/clock (default ZAI
+  blocked, healthy/explicit/continued healthy allowed, disabled option skips),
+  routing preference tests, 249 tests (1506 assertions) pass, typecheck and
+  check:gui clean, final tarball 25 files includes dispatchGuard.ts, and
+  isolated packed-install HOME/XDG smoke loaded plugin zai-usage active
+  (server/tui/rpc/gui) with bundled orchestrator prompt/guidance, no local
+  agent/AGENTS/routing files and working getConfig RPC. Live tools reflect the
+  changes (implementation/orchestrator top = opencode-go/deepseek-v4.1-flash#low,
+  ZAI cheap/GLM discouraged as weekly fully exhausted; GPT temporarily
+  unavailable in backoff at check time, so review fell back to Go DeepSeek
+  high). No service restart, credential access, provider settings change,
+  commit or push.
+
+- **D39 — model-following Model Hub indicator, weekly-exhausted 5h
+  suppression and consolidated legacy UI.** Decided 2026-12-27 after the user
+  reported that a Z.AI-only indicator showing 5h while weekly was exhausted
+  was pointless and that switching models should follow the chat model.
+  Shared GUI-safe helpers in `hubDisplay.ts`/`hubFormat.ts` map supported
+  active model metadata (Desktop `providerId/modelId` from the routed
+  composer or session, TUI `providerID/modelID` from `ui.model.current()`)
+  to subscription ids: built-in provider metadata for Z.AI (including the
+  configured `providerIDs` option), OpenCode Go, OpenAI/ChatGPT and Claude,
+  with an optional configured mapping (`subscriptionMapping`,
+  `providerSubscriptions`, `modelSubscriptions`) layered over it. Unknown
+  models are explicitly unmapped; a mapped subscription that is excluded,
+  unavailable or has no readable card yields a neutral **Model Hub**
+  indicator and never borrows another family's quota. `DisplayCard` now
+  carries `weeklyExhausted`, `shortSuppressed`, `shortVisible` and
+  `shortHiddenReason`; weekly at zero/hard-limited suppresses the 5h value and
+  inner ring (blank cell/dropped TUI row, not the `—` of a genuinely
+  unreported window), forces weekly "Limit" status, and keeps weekly status
+  plus reset countdown and a hidden-note in hover detail. Desktop now
+  registers one `model-hub` session.header slot, one popover and one narrow
+  pill (legacy `zai-usage` header/popover/pill removed); the TUI registers one
+  Model Hub sidebar widget (legacy Z.AI widget removed) whose focus line
+  follows the active model while listing all subscriptions. Backend
+  `zai_usage`, `getUsage`/`getHub` RPCs, storage, warnings and routing/quota
+  data are unchanged; Desktop legacy RPC cadence runs only if a legacy
+  surface is registered. Limitation: the window does not read the server
+  routing config's per-model `providerSubscriptions`; it uses supported
+  Desktop/TUI model metadata plus mapping passed through existing plugin
+  options when available. Verified with fixtures covering model switching,
+  unmapped/excluded/unavailable/no-reading/loading, configured mapping,
+  compact/narrow layouts, weekly 0/reset, healthy/partial Codex, single UI
+  surface registration, 261 tests, typecheck, check:gui (rebuilt
+  `gui/init.js`) and an isolated scratch `opencode-desktop --plugin-index`
+  showing one `zai-usage.model-hub` slot/popover and no load errors; no
+  shared service restart, config/private-file access, commit or push.

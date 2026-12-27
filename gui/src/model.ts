@@ -147,6 +147,8 @@ export function createUsageModel(ctx: WindowContext, hooks: { onWarning: (warnin
   let disposed = false
 
   const shown = (): boolean => Object.keys(surfaces).length > 0
+  const legacyShown = (): boolean => Object.keys(surfaces).some((surface) => surface === "legacy-header" || surface === "legacy-pill")
+  const hubShown = (): boolean => Object.keys(surfaces).some((surface) => surface === "hub-header" || surface === "hub-pill")
   const cooldownSeconds = (): number => Math.max(0, Math.ceil((hubBackoff.nextAt - System.Now()) / 1000))
 
   function cancel(handle: TaskHandle | undefined): void {
@@ -291,7 +293,7 @@ export function createUsageModel(ctx: WindowContext, hooks: { onWarning: (warnin
   function reschedule(): void {
     cancel(chaseTimer)
     chaseTimer = undefined
-    if (!shown()) return
+    if (!shown() || !legacyShown()) return
     const current = snapshot
     if (current === null || !current.ok) return
     const now = System.Now()
@@ -318,8 +320,8 @@ export function createUsageModel(ctx: WindowContext, hooks: { onWarning: (warnin
     cadenceTimer = task.delay(PERIODIC_REFRESH_S, () => {
       cadenceTimer = undefined
       if (disposed || !shown()) return
-      void refresh(false)
-      void refreshHub(false)
+      if (legacyShown()) void refresh(false)
+      if (hubShown()) void refreshHub(false)
       syncCadence()
     })
   }
@@ -382,8 +384,8 @@ export function createUsageModel(ctx: WindowContext, hooks: { onWarning: (warnin
     if (!up || disposed) return
     changed.Fire()
     if (shown()) {
-      void refresh(false)
-      void refreshHub(false)
+      if (legacyShown()) void refresh(false)
+      if (hubShown()) void refreshHub(false)
     }
   })
 

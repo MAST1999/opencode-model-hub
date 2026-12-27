@@ -134,8 +134,64 @@ const hubWindow = {
     projectionConfidence: { type: "string", enum: ["none", "low", "medium", "high"] },
     rollingUncertainty: { type: "boolean" },
     rateNote: { type: "string" },
+    /** Remaining quota expressed in off-peak-equivalent work at the current scheduled rate; null when unknown. */
+    effectiveRemainingPercent: { type: ["number", "null"] },
+    /** Current metered multiplier relative to the off-peak baseline; null when the schedule is unknown. */
+    peakMultiplier: { type: ["number", "null"] },
+    /** Exhaustion projection applying scheduled rate changes forward; distinct from observed baseline projection. */
+    peakAdjustedProjectedExhaustAt: { type: ["number", "null"] },
+    peakAdjustedNote: { type: "string" },
   },
   required: [...usageWindow.required, "limited", "startAt", "elapsedPercent", "pace", "displayOnly", "recentRatePerHour", "historicalAverageRatePerHour", "sustainableRatePerHour", "projectedExhaustAt", "projectionConfidence", "rollingUncertainty"],
+  additionalProperties: false,
+} as const
+
+const peakModelInfo = {
+  type: "object",
+  properties: {
+    model: { type: "string" },
+    scheduled: { type: "boolean" },
+    phase: { type: "string", enum: ["peak", "off-peak", "near-peak", "unknown"] },
+    peak: { type: "boolean" },
+    nearPeak: { type: "boolean" },
+    label: { type: "string" },
+    multiplier: { type: ["number", "null"] },
+    currentRate: { type: ["number", "null"] },
+    offPeakRate: { type: ["number", "null"] },
+    peakRate: { type: ["number", "null"] },
+    nextChangeAt: { type: ["number", "null"] },
+    nextChangeInMinutes: { type: ["number", "null"] },
+    nextPhase: { type: ["string", "null"], enum: ["peak", "off-peak", null] },
+    nearPeakMinutes: { type: ["number", "null"] },
+    source: { type: "string" },
+    plan: { type: "string" },
+    advice: { type: "string" },
+  },
+  required: ["model", "scheduled", "phase", "peak", "nearPeak", "label", "multiplier", "currentRate", "offPeakRate", "peakRate", "nextChangeAt", "nextChangeInMinutes", "nextPhase", "nearPeakMinutes", "advice"],
+  additionalProperties: false,
+} as const
+
+const peakSummary = {
+  type: "object",
+  properties: {
+    scheduled: { type: "boolean" },
+    status: { type: "string", enum: ["peak", "off-peak", "near-peak", "unknown", "mixed"] },
+    label: { type: "string" },
+    multiplier: { type: ["number", "null"] },
+    currentRate: { type: ["number", "null"] },
+    offPeakRate: { type: ["number", "null"] },
+    peakRate: { type: ["number", "null"] },
+    nextChangeAt: { type: ["number", "null"] },
+    nextChangeInMinutes: { type: ["number", "null"] },
+    nextPhase: { type: ["string", "null"], enum: ["peak", "off-peak", null] },
+    nearPeakMinutes: { type: ["number", "null"] },
+    timezone: { type: "string" },
+    source: { type: "string" },
+    plan: { type: "string" },
+    advice: { type: "string" },
+    models: { type: "array", items: peakModelInfo },
+  },
+  required: ["scheduled", "status", "label", "multiplier", "currentRate", "offPeakRate", "peakRate", "nextChangeAt", "nextChangeInMinutes", "nextPhase", "nearPeakMinutes", "advice", "models"],
   additionalProperties: false,
 } as const
 
@@ -152,8 +208,9 @@ const subscriptionSnapshot = {
     source: { type: "string" },
     stale: { type: "boolean" },
     integration: { type: "string" },
+    peak: peakSummary,
   },
-  required: ["id", "name", "status", "level", "windows", "fetchedAt", "source", "stale", "integration"],
+  required: ["id", "name", "status", "level", "windows", "fetchedAt", "source", "stale", "integration", "peak"],
   additionalProperties: false,
 } as const
 
@@ -313,6 +370,51 @@ export type HubWindow = UsageWindow & {
   projectionConfidence: "none" | "low" | "medium" | "high"
   rollingUncertainty: boolean
   rateNote?: string
+  effectiveRemainingPercent?: number | null
+  peakMultiplier?: number | null
+  peakAdjustedProjectedExhaustAt?: number | null
+  peakAdjustedNote?: string
+}
+
+export type PeakPhase = "peak" | "off-peak" | "near-peak" | "unknown"
+
+export type PeakModelInfo = {
+  model: string
+  scheduled: boolean
+  phase: PeakPhase
+  peak: boolean
+  nearPeak: boolean
+  label: string
+  multiplier: number | null
+  currentRate: number | null
+  offPeakRate: number | null
+  peakRate: number | null
+  nextChangeAt: number | null
+  nextChangeInMinutes: number | null
+  nextPhase: "peak" | "off-peak" | null
+  nearPeakMinutes: number | null
+  source?: string
+  plan?: string
+  advice: string
+}
+
+export type PeakSummary = {
+  scheduled: boolean
+  status: PeakPhase | "mixed"
+  label: string
+  multiplier: number | null
+  currentRate: number | null
+  offPeakRate: number | null
+  peakRate: number | null
+  nextChangeAt: number | null
+  nextChangeInMinutes: number | null
+  nextPhase: "peak" | "off-peak" | null
+  nearPeakMinutes: number | null
+  timezone?: string
+  source?: string
+  plan?: string
+  advice: string
+  models: PeakModelInfo[]
 }
 
 export type SubscriptionSnapshot = {
@@ -326,6 +428,7 @@ export type SubscriptionSnapshot = {
   source: string
   stale: boolean
   integration: string
+  peak?: PeakSummary
 }
 
 export type HubSnapshot = {

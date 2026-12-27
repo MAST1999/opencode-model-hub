@@ -1,5 +1,6 @@
 import type { UsageSnapshot, UsageWindow } from "../../rpc.js"
 import { type ResetNames, peakStatus, tightestWindow } from "../../usage.js"
+import { peakWindowLabel } from "../../peak.js"
 import { percent, readingAge, resetText, summarize, toneColor, type Tone, toneOf } from "./format.js"
 import type { Ask, UsageModel } from "./model.js"
 
@@ -166,7 +167,7 @@ export function buildDetails(ui: UiLibrary, model: UsageModel, names: ResetNames
         ui.text("Z.AI Coding Plan", { size: 13, weight: "medium" }),
         ui.row({ gap: 4 }, [
           ui.text(head, { size: 11, color: "text-muted", noWrap: true }),
-          ui.text(`· ${peak.label}`, { size: 11, color: peak.peak ? "status-warning" : "status-success", noWrap: true }),
+          ui.text(`· ${peakWindowLabel(peak)}`, { size: 11, color: peak.peak || peak.nearPeak ? "status-warning" : "status-success", noWrap: true }),
         ]),
       ]),
       ...body,

@@ -1,5 +1,15 @@
 import type { HubSnapshot, HubWindow, SubscriptionSnapshot, UsageWindow } from "./rpc.js"
 import { formatAge, formatClock, formatRelative, shortHash } from "./usage.js"
+import {
+  effectiveRemainingPercent,
+  peakStatusAt,
+  peakSummaryForModels,
+  projectExhaustionWithPeak,
+  samePeakSchedule,
+  type PeakModelBinding,
+  type PeakSchedule,
+  type PeakStatus,
+} from "./peakEval.js"
 export type { HubSnapshot, HubWindow, SubscriptionSnapshot }
 
 /**
@@ -332,6 +342,13 @@ export function estimateSustainableRate(
  * reset ambiguity. Uses recent samples blended with the historical average
  * (never the sustainable threshold rate). Never projects past resetAt.
  */
+export function blendedObservedRate(recent: RateEstimate, historical: RateEstimate): number | null {
+  if (recent.ratePerHour !== null && recent.confidence !== "none") {
+    return historical.ratePerHour !== null ? recent.ratePerHour * 0.6 + historical.ratePerHour * 0.4 : recent.ratePerHour
+  }
+  return historical.ratePerHour
+}
+
 export function projectExhaustion(
   window: UsageWindow,
   elapsed: number | null,
@@ -349,12 +366,7 @@ export function projectExhaustion(
   if (guarded) {
     return { at: null, confidence: "none", rollingUncertainty: rolling, note: "guarded: too little elapsed usage or already limited" }
   }
-  const blended =
-    recent.ratePerHour !== null && recent.confidence !== "none"
-      ? historical.ratePerHour !== null
-        ? recent.ratePerHour * 0.6 + historical.ratePerHour * 0.4
-        : recent.ratePerHour
-      : historical.ratePerHour
+  const blended = blendedObservedRate(recent, historical)
   if (blended === null || blended <= 0) {
     return { at: null, confidence: "none", rollingUncertainty: rolling, note: "no usable burn rate" }
   }
@@ -398,12 +410,31 @@ export function decorateWindow(
   history: readonly HistoryPoint[],
   subscription: RawSubscription,
   now: number,
+  peak?: { status: PeakStatus; schedule?: PeakSchedule | false },
 ): HubWindow {
   const elapsed = elapsedPercent(window.id, window.resetAt, now)
   const recent = estimateRecentRate(history, subscription, window, now)
   const historical = estimateHistoricalRate(window.id, elapsed, window.usedPercent, window.resetAt)
   const sustainable = estimateSustainableRate(window.id, window.usedPercent, window.resetAt, now)
   const projected = projectExhaustion(window, elapsed, recent, historical, now)
+  const peakStatus = peak?.status
+  const blended = blendedObservedRate(recent, historical)
+  const guarded =
+    window.limited === true ||
+    window.usedPercent < MIN_USED_FOR_PROJECTION_PERCENT ||
+    elapsed === null ||
+    elapsed < MIN_ELAPSED_FOR_RATE_PERCENT ||
+    (window.resetAt !== null && window.resetAt <= now)
+  const peakProjected = peak?.schedule
+    ? guarded
+      ? { at: null, note: "peak-adjusted projection guarded: too little elapsed usage or already limited", basis: "peak-adjusted" as const }
+      : projectExhaustionWithPeak(
+          { remainingPercent: window.remainingPercent, resetAt: window.resetAt },
+          blended,
+          peak.schedule,
+          now,
+        )
+    : { at: null, note: "peak-adjusted projection unavailable: no confirmed peak schedule", basis: "unknown" as const }
   return {
     ...window,
     limited: window.limited === true,
@@ -421,10 +452,18 @@ export function decorateWindow(
       recent.note?.includes("reset cycle")
         ? recent.note
         : projected.note ?? sustainable.note ?? recent.note ?? historical.note,
+    effectiveRemainingPercent: effectiveRemainingPercent(window.remainingPercent, peakStatus),
+    peakMultiplier: peakStatus?.scheduled ? peakStatus.multiplier : null,
+    peakAdjustedProjectedExhaustAt: peakProjected.at,
+    peakAdjustedNote: peakProjected.note,
   }
 }
 /** An undecorated subscription, as an adapter builds it before pace/rates. */
-export type RawSubscription = Omit<SubscriptionSnapshot, "windows"> & { windows: UsageWindow[] }
+export type RawSubscription = Omit<SubscriptionSnapshot, "windows" | "peak"> & {
+  windows: UsageWindow[]
+  /** Per-model peak schedules configured for this subscription (unknown models stay unknown). */
+  peakModels?: readonly PeakModelBinding[]
+}
 
 /** Decorate every window of one subscription snapshot. */
 export function decorateSubscription(
@@ -432,10 +471,21 @@ export function decorateSubscription(
   history: readonly HistoryPoint[],
   now: number,
 ): SubscriptionSnapshot {
-  if (subscription.status !== "ok") return { ...subscription, windows: [], stale: false }
+  const { peakModels, ...base } = subscription
+  const bindings = peakModels ?? []
+  const peak = peakSummaryForModels(bindings, now)
+  if (subscription.status !== "ok") return { ...base, peak, windows: [], stale: false }
+  const scheduled = bindings.filter((binding): binding is { model: string; schedule: PeakSchedule } => typeof binding.schedule === "object" && binding.schedule !== null)
+  const uniform =
+    scheduled.length > 0 &&
+    scheduled.length === bindings.length &&
+    bindings.every((binding) => samePeakSchedule(binding.schedule, bindings[0].schedule))
+  const schedule = uniform ? scheduled[0].schedule : undefined
+  const windowPeak = schedule ? { status: peakStatusAt(schedule, now), schedule } : undefined
   return {
-    ...subscription,
-    windows: subscription.windows.map((window) => decorateWindow(window, history, subscription, now)),
+    ...base,
+    peak,
+    windows: subscription.windows.map((window) => decorateWindow(window, history, subscription, now, windowPeak)),
   }
 }
 
@@ -449,7 +499,10 @@ export function unavailableSubscription(
   status: SubscriptionStatus = "unavailable",
 ): SubscriptionSnapshot {
   // 0 means no quota reading was ever obtained; never fabricate freshness.
-  return { id, name, status, level: "", windows: [], error, fetchedAt, source: "", stale: false, integration }
+  return {
+    id, name, status, level: "", windows: [], error, fetchedAt, source: "", stale: false, integration,
+    peak: peakSummaryForModels([], 0),
+  }
 }
 
 /** The two ring windows: outer weekly, inner 5h/rolling remaining. */
@@ -523,7 +576,31 @@ function windowLineText(window: HubWindow, now: number): string {
     window.projectedExhaustAt !== null
       ? `projected exhaustion ${new Date(window.projectedExhaustAt).toISOString()} (${window.projectionConfidence}${window.rollingUncertainty ? ", rolling uncertain" : ""})`
       : null
-  return `${label}: ${Math.round(window.usedPercent)}% used / ${Math.round(window.remainingPercent)}% left${limited}${displayOnly} · ${reset}${rates.length > 0 ? ` · ${rates.join(" · ")}` : ""} · pace ${window.pace}${projected ? ` · ${projected}` : ""}`
+  const effective =
+    window.effectiveRemainingPercent !== undefined && window.effectiveRemainingPercent !== null
+      ? `effective ${Math.round(window.effectiveRemainingPercent)}% off-peak-equivalent at ${window.peakMultiplier ?? 1}× burn`
+      : null
+  const peakProjected =
+    window.peakAdjustedProjectedExhaustAt !== undefined && window.peakAdjustedProjectedExhaustAt !== null
+      ? `peak-adjusted exhaustion ${new Date(window.peakAdjustedProjectedExhaustAt).toISOString()}`
+      : null
+  return `${label}: ${Math.round(window.usedPercent)}% used / ${Math.round(window.remainingPercent)}% left${limited}${displayOnly} · ${reset}${rates.length > 0 ? ` · ${rates.join(" · ")}` : ""} · pace ${window.pace}${projected ? ` · ${projected}` : ""}${effective ? ` · ${effective}` : ""}${peakProjected ? ` · ${peakProjected}` : ""}`
+}
+
+/** Peak lines for agent text/JSON; unknown is never rendered as off-peak. */
+export function peakToolLines(peak: SubscriptionSnapshot["peak"], now: number = Date.now()): string[] {
+  if (!peak) return []
+  const lines: string[] = []
+  const next = peak.nextChangeAt !== null && peak.nextChangeInMinutes !== null ? `next change in ${peak.nextChangeInMinutes}m` : null
+  const multiplier = peak.scheduled && peak.multiplier !== null ? `${peak.multiplier}× off-peak burn` : null
+  lines.push(`  Peak: ${peak.label}${next ? ` · ${next}` : ""}${multiplier && peak.status === "peak" ? ` · ${multiplier}` : ""}${peak.status === "peak" || peak.status === "near-peak" || peak.status === "unknown" ? ` — ${peak.advice}` : ""}`)
+  if (peak.status === "mixed") {
+    for (const model of peak.models) {
+      const modelNext = model.nextChangeAt !== null && model.nextChangeInMinutes !== null ? ` (next change in ${model.nextChangeInMinutes}m)` : ""
+      lines.push(`    - ${model.model}: ${model.label}${modelNext}${model.phase === "peak" || model.phase === "near-peak" ? ` — ${model.advice}` : ""}`)
+    }
+  }
+  return lines
 }
 
 /** Comparison rows across every subscription, binding ones first. */
@@ -584,6 +661,7 @@ export function hubToolText(snapshot: HubSnapshot, now: number = Date.now()): st
     const head = [sub.level ? `${sub.level} plan` : "", age].filter(Boolean).join(" · ")
     const staleNote = sub.stale ? " · stale reading (not current)" : ""
     lines.push(`- ${sub.name}: ${head}${staleNote}`)
+    lines.push(...peakToolLines(sub.peak, now))
     if (sub.windows.length === 0) lines.push("  no quota windows reported; never assume healthy")
     for (const window of sub.windows) lines.push(`  ${windowLineText(window, now)}`)
     const row = compareSubscriptions(snapshot, now).find((candidate) => candidate.id === sub.id)
@@ -664,6 +742,7 @@ export function hubRows(snapshot: HubSnapshot, now: number = Date.now()): HubRow
     if (sub.status === "ok" && sub.windows.length === 0) lines.push("No quota details available")
     else {
       for (const window of sub.windows) lines.push(windowLineText(window, now))
+      lines.push(...peakToolLines(sub.peak, now).map((line) => line.trimStart()))
       const missing = !hasRequiredWindows(sub)
       if (missing) lines.push(`partial quota: missing ${requiredWindowIDs(sub.id).join(", ")}; never assume healthy`)
     }

@@ -6,37 +6,70 @@
   // Ranking follows ordinary agent preferences, groups, capability, cost and
   // effort — no subscription is preferred. Recommendations are advisory;
   // manual model overrides always win.
+  // Guidance: implementation prefers capable cheaper models first (e.g.
+  // DeepSeek Flash, HY Flash, or an eligible cheap Z.AI model) then a
+  // stronger review model (e.g. GPT Sol when available/allowed); the
+  // orchestrator agent prefers a cheap capable coordinator; strongest
+  // models are reserved for complex precision, 3D and review.
+  //
+  // Folder-local overrides live in <folder>/.opencode/model-routing.jsonc and
+  // inherit down nested repositories (see model-routing.local.example.jsonc).
+  // Peak schedules are configured per model/provider under top-level "peak"
+  // (nearPeakMinutes default 30, provider defaults) and per-model "peak"
+  // overrides; layers inherit field-by-field. Missing schedule = unknown, never
+  // confirmed off-peak. The Z.AI entries below use the current credits-based
+  // plan (off-peak 0.5x standard, peak 1x standard => 2x off-peak burn,
+  // Mon-Fri 14:00-18:00 Asia/Singapore; source docs.z.ai/devpack/overview).
+  // Legacy Z.AI Plan V2/Team rates differ per model (GLM-5.4 0.67x/2x,
+  // GLM-5.3 1x/3x, GLM-5.3-Flash 0.2x/0.6x; source
+  // docs.z.ai/devpack/notice/usage-revision): override those model peak fields
+  // if your account is on a legacy plan. OpenCode Go, ChatGPT/Codex, Claude
+  // and Gemini have no confirmed recurring time-of-day peak in official docs,
+  // so they intentionally have no peak schedule (unknown, not off-peak).
+  //
+  // Optional restrictions: { "allowProviders": [...], "denyProviders": [...],
+  // "allowModels": ["provider/model"], "denyModels": ["provider/model#variant"] }.
+  // They can only tighten OpenCode's own provider policies. A model without a
+  // usage adapter can set "quota": "unknown" to stay usable when explicitly
+  // allowed, without ever being assumed healthy; with providerSubscriptions
+  // ["claude"] and top-level "claudeUsage": true in a folder rule, a fresh
+  // Claude Code statusLine reading is used when available and unknown-quota
+  // fallback applies when partial, stale or unavailable.
   "version": 1,
+  "peak": {
+    // Default warning window before a scheduled peak starts (minutes).
+    "nearPeakMinutes": 30
+  },
   "models": {
     "opencode-go/hy4-flash#high": {
       "providerSubscriptions": ["go"],
       "modelSubscriptions": [],
       "cost": "cheap",
       "variants": ["none", "high"],
-      "strengths": ["implementation", "mechanical", "single-instruction", "multi-agent"],
+      "strengths": ["implementation", "mechanical", "single-instruction", "multi-agent", "delegation"],
       "weaknesses": ["review", "complex-investigation", "3d"],
       "effort": "high",
-      "notes": "Simple implementations when one instruction covers the task and no judgement is needed (searches, format conversions, mechanical edits). Use high effort."
+      "notes": "Cheap capable implementation model for simple/mechanical work when one instruction covers the task and no judgement is needed; also a cheap coordinator option. Use high effort; review its output with a stronger model."
     },
     "opencode-go/muse-ember-1.1#medium": {
       "providerSubscriptions": ["go"],
       "modelSubscriptions": [],
       "cost": "cheap",
       "variants": ["minimal", "low", "medium", "high", "xhigh", "max"],
-      "strengths": ["implementation", "broad-work", "mechanical", "cheap-batch"],
+      "strengths": ["implementation", "broad-work", "mechanical", "cheap-batch", "delegation"],
       "weaknesses": ["review", "deep-reasoning", "3d"],
       "effort": "medium",
-      "notes": "Cheap and fast for broad routine work; verify its output. Use medium effort."
+      "notes": "Cheap capable implementation model for broad routine work; also a cheap coordinator option. Verify its output and review with a stronger model. Use medium effort."
     },
     "opencode-go/deepseek-v4.1-flash#low": {
       "providerSubscriptions": ["go"],
       "modelSubscriptions": [],
       "cost": "cheap",
       "variants": ["low", "high", "max"],
-      "strengths": ["investigation", "reasoning", "file-interaction", "planning"],
+      "strengths": ["implementation", "investigation", "reasoning", "file-interaction", "planning", "delegation", "coordination"],
       "weaknesses": ["3d"],
       "effort": "low",
-      "notes": "Use low effort for everything. NOT THE FAST VERSION: use this when the worker must reason about how files interact or the task is an investigation with no known answer."
+      "notes": "Cheap capable implementation/coordinator model: use low effort for everything. NOT THE FAST VERSION: use this when the worker must reason about how files interact, implement changes, coordinate/delegate, or investigate with no known answer; review its output with a stronger model."
     },
     "opencode-go/deepseek-v4.1-flash-fast#low": {
       "providerSubscriptions": ["go"],
@@ -58,6 +91,27 @@
       "effort": "high",
       "notes": "Reasoning-oriented Go model for investigation and quality work."
     },
+    "zai-coding-plan/glm-5.3-flash#low": {
+      "providerSubscriptions": ["zai"],
+      "modelSubscriptions": [],
+      "cost": "cheap",
+      "variants": ["low", "high", "max"],
+      "strengths": ["implementation", "mechanical", "single-instruction", "delegation"],
+      "weaknesses": ["review", "complex-investigation", "3d"],
+      "effort": "low",
+      "peak": {
+        "timezone": "Asia/Singapore",
+        "days": [1, 2, 3, 4, 5],
+        "start": "14:00",
+        "end": "18:00",
+        "offPeakRate": 0.5,
+        "peakRate": 1,
+        "nearPeakMinutes": 30,
+        "plan": "Z.AI GLM Coding Plan credits-based (current)",
+        "source": "https://docs.z.ai/devpack/overview"
+      },
+      "notes": "Eligible cheap Z.AI implementation/coordinator option when your plan offers it and quota is healthy; never choose while exhausted or limited. Review its output with a stronger model."
+    },
     "zai-coding-plan/glm-5.4#high": {
       "providerSubscriptions": ["zai"],
       "modelSubscriptions": [],
@@ -66,6 +120,17 @@
       "strengths": ["quality", "review", "planning", "orchestration", "complex-reasoning"],
       "weaknesses": ["3d"],
       "effort": "high",
+      "peak": {
+        "timezone": "Asia/Singapore",
+        "days": [1, 2, 3, 4, 5],
+        "start": "14:00",
+        "end": "18:00",
+        "offPeakRate": 0.5,
+        "peakRate": 1,
+        "nearPeakMinutes": 30,
+        "plan": "Z.AI GLM Coding Plan credits-based (current)",
+        "source": "https://docs.z.ai/devpack/overview"
+      },
       "notes": "Strong judgement, review, planning and orchestration."
     },
     "zai-coding-plan/glm-5.4#max": {
@@ -76,7 +141,38 @@
       "strengths": ["quality", "deep-problem", "review", "planning"],
       "weaknesses": ["3d"],
       "effort": "high",
+      "peak": {
+        "timezone": "Asia/Singapore",
+        "days": [1, 2, 3, 4, 5],
+        "start": "14:00",
+        "end": "18:00",
+        "offPeakRate": 0.5,
+        "peakRate": 1,
+        "nearPeakMinutes": 30,
+        "plan": "Z.AI GLM Coding Plan credits-based (current)",
+        "source": "https://docs.z.ai/devpack/overview"
+      },
       "notes": "Max effort for hard problems and deep review."
+    },
+    "openai/gpt-6-sol#medium": {
+      "providerSubscriptions": ["gpt"],
+      "modelSubscriptions": [],
+      "cost": "premium",
+      "variants": ["none", "low", "medium", "high", "xhigh", "max"],
+      "strengths": ["review", "quality", "planning"],
+      "weaknesses": ["cheap-batch"],
+      "effort": "medium",
+      "notes": "Premium strong review model example for independent review of generated work when available, eligible and allowed (e.g. GPT Sol)."
+    },
+    "openai/gpt-6-sol#high": {
+      "providerSubscriptions": ["gpt"],
+      "modelSubscriptions": [],
+      "cost": "premium",
+      "variants": ["none", "low", "medium", "high", "xhigh", "max"],
+      "strengths": ["review", "deep-review", "quality", "complex-reasoning", "precision"],
+      "weaknesses": ["cheap-batch"],
+      "effort": "high",
+      "notes": "Premium strongest effort for deep/complex review, complex precision and important work when available, eligible and allowed (e.g. GPT Sol)."
     },
     "openai/gpt-6.3-astra#low": {
       "providerSubscriptions": ["gpt"],
@@ -111,12 +207,14 @@
   },
   "groups": {
     "cheap-strong": [
+      "opencode-go/deepseek-v4.1-flash#low",
       "opencode-go/hy4-flash#high",
       "opencode-go/muse-ember-1.1#medium",
-      "opencode-go/deepseek-v4.1-flash#low"
+      "zai-coding-plan/glm-5.3-flash#low"
     ],
     "strong-thinking": [
       "zai-coding-plan/glm-5.4#max",
+      "openai/gpt-6-sol#high",
       "openai/gpt-6.3-astra#high",
       "opencode-go/deepseek-v4.1-flash#high"
     ],
@@ -126,7 +224,9 @@
     ],
     "quality": [
       "zai-coding-plan/glm-5.4#high",
+      "openai/gpt-6-sol#medium",
       "openai/gpt-6.3-astra#medium",
+      "openai/gpt-6-sol#high",
       "zai-coding-plan/glm-5.4#max",
       "opencode-go/deepseek-v4.1-flash#high"
     ]
@@ -134,8 +234,8 @@
   "agents": {
     "explore": {
       "models": [
-        "opencode-go/muse-ember-1.1#medium",
         "opencode-go/deepseek-v4.1-flash#low",
+        "opencode-go/muse-ember-1.1#medium",
         "opencode-go/hy4-flash#high",
         "openai/gpt-6.3-astra#low"
       ],
@@ -143,7 +243,9 @@
     },
     "general": {
       "models": [
+        "opencode-go/deepseek-v4.1-flash#low",
         "opencode-go/hy4-flash#high",
+        "zai-coding-plan/glm-5.3-flash#low",
         "opencode-go/muse-ember-1.1#medium",
         "zai-coding-plan/glm-5.4#high",
         "openai/gpt-6.3-astra#medium"
@@ -152,6 +254,8 @@
     },
     "review": {
       "models": [
+        "openai/gpt-6-sol#medium",
+        "openai/gpt-6-sol#high",
         "zai-coding-plan/glm-5.4#high",
         "openai/gpt-6.3-astra#medium",
         "opencode-go/deepseek-v4.1-flash#high",
@@ -162,13 +266,14 @@
     },
     "orchestrator": {
       "models": [
-        "zai-coding-plan/glm-5.4#high",
-        "openai/gpt-6.3-astra#medium",
         "opencode-go/deepseek-v4.1-flash#low",
         "opencode-go/hy4-flash#high",
-        "opencode-go/muse-ember-1.1#medium"
+        "opencode-go/muse-ember-1.1#medium",
+        "zai-coding-plan/glm-5.3-flash#low",
+        "zai-coding-plan/glm-5.4#high",
+        "openai/gpt-6.3-astra#medium"
       ],
-      "groups": ["quality", "cheap-strong"]
+      "groups": ["cheap-strong", "quality"]
     }
   }
 }

@@ -25,6 +25,30 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// peak.ts
+var DEFAULT_ZAI_PEAK_SCHEDULE, FIXED_OFFSETS;
+var init_peak = __esm({
+  "peak.ts"() {
+    "use strict";
+    DEFAULT_ZAI_PEAK_SCHEDULE = {
+      timezone: "Asia/Singapore",
+      days: [1, 2, 3, 4, 5],
+      startMinute: 14 * 60,
+      endMinute: 18 * 60,
+      offPeakRate: 0.5,
+      peakRate: 1,
+      nearPeakMinutes: 30,
+      source: "https://docs.z.ai/devpack/overview",
+      plan: "Z.AI GLM Coding Plan credits-based (current)"
+    };
+    FIXED_OFFSETS = {
+      "Asia/Singapore": 8 * 60,
+      "UTC": 0,
+      "Etc/UTC": 0
+    };
+  }
+});
+
 // usage.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -45,18 +69,6 @@ function rpcFailureMessage(answer) {
   if (typeof message === "string" && message) return message;
   return answer.error ?? (answer.status > 0 ? `http status: ${answer.status}` : "usage unavailable");
 }
-function isSameDay(left, right) {
-  return left.getFullYear() === right.getFullYear() && left.getMonth() === right.getMonth() && left.getDate() === right.getDate();
-}
-function formatResetWith(names, resetAt, now = Date.now()) {
-  if (resetAt <= now) return "now";
-  const date = new Date(resetAt);
-  const currentDate = new Date(now);
-  const time = names.clock(resetAt);
-  if (isSameDay(date, currentDate)) return time;
-  if (resetAt - now < 7 * 864e5) return `${names.weekday(resetAt)} ${time}`;
-  return `${names.date(resetAt)} ${time}`;
-}
 function formatAge(epochMs, now = Date.now()) {
   const seconds = Math.max(0, Math.round((now - epochMs) / 1e3));
   if (seconds < 60) return "just now";
@@ -64,23 +76,6 @@ function formatAge(epochMs, now = Date.now()) {
   if (minutes < 60) return `${minutes}m ago`;
   const hours = Math.round(minutes / 60);
   return `${hours}h ago`;
-}
-function remainingTone(remainingPercent) {
-  if (remainingPercent >= 50) return "success";
-  if (remainingPercent >= 25) return "warning";
-  return "error";
-}
-function tightestWindow(windows) {
-  let best;
-  let bestRank = Number.POSITIVE_INFINITY;
-  for (const window of windows) {
-    const rank = window.kind === "coding" ? 0 : 1;
-    if (best === void 0 || rank < bestRank || rank === bestRank && window.usedPercent > best.usedPercent) {
-      best = window;
-      bestRank = rank;
-    }
-  }
-  return best;
 }
 function matchesWidgetProvider(providerID, providerIDs) {
   if (!providerID) return false;
@@ -100,25 +95,17 @@ function pendingReset(windows, fetchedAt, now = Date.now()) {
   }
   return pending;
 }
-function peakStatus(now = Date.now()) {
-  const beijing = new Date(now + SGT_OFFSET_MS);
-  const day = beijing.getUTCDay();
-  const hour = beijing.getUTCHours();
-  const peak = day >= 1 && day <= 5 && hour >= 14 && hour < 18;
-  return { peak, label: peak ? "peak 1\xD7" : "off-peak 0.5\xD7" };
-}
 function windowCycleKey(window) {
   return window.resetAt === null ? "" : String(window.resetAt);
 }
-var WEEKDAYS, DEFAULT_PROVIDER_IDS, WIDGET_PROVIDER_SUBSTRINGS, RESET_SETTLE_MS, SGT_OFFSET_MS, DEFAULT_WARN_THRESHOLDS, DEFAULT_WARN_THRESHOLD, TARGET_LOOKBACK_MS, STALE_STATE_MS;
+var DEFAULT_PROVIDER_IDS, WIDGET_PROVIDER_SUBSTRINGS, RESET_SETTLE_MS, DEFAULT_WARN_THRESHOLDS, DEFAULT_WARN_THRESHOLD, TARGET_LOOKBACK_MS, STALE_STATE_MS;
 var init_usage = __esm({
   "usage.ts"() {
     "use strict";
-    WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    init_peak();
     DEFAULT_PROVIDER_IDS = ["zai-coding-plan", "zhipuai-coding-plan"];
     WIDGET_PROVIDER_SUBSTRINGS = ["zai-coding", "zhipu"];
     RESET_SETTLE_MS = 3e3;
-    SGT_OFFSET_MS = 8 * 36e5;
     DEFAULT_WARN_THRESHOLDS = [40, 60, 90];
     DEFAULT_WARN_THRESHOLD = DEFAULT_WARN_THRESHOLDS[0];
     TARGET_LOOKBACK_MS = 24 * 36e5;
@@ -126,44 +113,15 @@ var init_usage = __esm({
   }
 });
 
-// hub.ts
-function clampPercent(value) {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(100, Math.max(0, value));
-}
+// hubDisplay.ts
 function isShortWindow(id) {
   return id === "5h" || id === "rolling" || /^\d+h$/.test(id);
 }
 function isWeeklyWindow(id) {
   return id === "weekly" || /^\d+d$/.test(id);
 }
-function formatRate(perHour) {
-  if (perHour === null || !Number.isFinite(perHour)) return null;
-  if (perHour === 0) return "0%/h";
-  const abs = Math.abs(perHour);
-  if (abs < 0.01) return "<0.01%/h";
-  if (abs < 1) return `${perHour.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}%/h`;
-  if (abs < 10) return `${perHour.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}%/h`;
-  return `${perHour.toFixed(1)}%/h`;
-}
-function ringWindows(windows) {
-  const coding = windows.filter((window) => window.kind === "coding" && !window.displayOnly);
-  const outer = coding.find((window) => window.id === "weekly") ?? coding.find((window) => isWeeklyWindow(window.id)) ?? null;
-  const inner = coding.find((window) => window.id === "5h" || window.id === "rolling") ?? coding.find((window) => isShortWindow(window.id)) ?? null;
-  return { outer, inner };
-}
-function requiredWindowIDs(subscriptionID) {
-  return subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"];
-}
-function hasRequiredWindows(subscription) {
-  return requiredWindowIDs(subscription.id).every(
-    (needed) => subscription.windows.some(
-      (window) => (needed === "5h" ? isShortWindow(window.id) : window.id === needed) && window.kind !== "mcp" && !window.displayOnly && window.resetAt !== null
-    )
-  );
-}
 function ringGlyph(remainingPercent) {
-  const value = clampPercent(remainingPercent);
+  const value = Math.min(100, Math.max(0, remainingPercent));
   if (value <= 0) return "\u25CB";
   if (value < 25) return "\u25D4";
   if (value < 50) return "\u25D1";
@@ -186,16 +144,105 @@ function paceMarker(pace) {
       return "?";
   }
 }
-var HOUR_MS, DAY_MS, MAX_HISTORY_AGE_MS, RECENT_RATE_LOOKBACK_MS, MIN_RATE_SPAN_MS;
-var init_hub = __esm({
-  "hub.ts"() {
+function ringWindows(windows) {
+  const coding = windows.filter((window) => window.kind === "coding" && !window.displayOnly);
+  const outer = coding.find((window) => window.id === "weekly") ?? coding.find((window) => isWeeklyWindow(window.id)) ?? null;
+  const inner = coding.find((window) => window.id === "5h" || window.id === "rolling") ?? coding.find((window) => isShortWindow(window.id)) ?? null;
+  return { outer, inner };
+}
+function requiredWindowIDs(subscriptionID) {
+  return subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"];
+}
+function hasRequiredWindows(subscription) {
+  return requiredWindowIDs(subscription.id).every(
+    (needed) => subscription.windows.some(
+      (window) => (needed === "5h" ? isShortWindow(window.id) : window.id === needed) && window.kind !== "mcp" && !window.displayOnly && window.resetAt !== null
+    )
+  );
+}
+function normalizedModelIdentity(input) {
+  if (!input) return null;
+  const providerRaw = input.providerID ?? input.providerId ?? "";
+  const providerID = typeof providerRaw === "string" ? providerRaw.trim() : "";
+  if (!providerID) return null;
+  const modelRaw = input.modelID ?? input.modelId ?? null;
+  const modelID = typeof modelRaw === "string" && modelRaw.trim() ? modelRaw.trim() : null;
+  const variantRaw = input.variant ?? null;
+  const variant = typeof variantRaw === "string" && variantRaw.trim() ? variantRaw.trim() : null;
+  return { providerID, modelID, variant };
+}
+function stringList(value) {
+  if (!Array.isArray(value)) return void 0;
+  const list = value.filter((item) => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
+  return list;
+}
+function subscriptionRecord(raw) {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return void 0;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const list = stringList(value);
+    if (list !== void 0 && key.trim() !== "") out[key.trim()] = list;
+  }
+  return Object.keys(out).length > 0 ? out : void 0;
+}
+function readSubscriptionMapping(raw) {
+  if (typeof raw !== "object" || raw === null) return void 0;
+  const record = raw;
+  const nested = record.subscriptionMapping;
+  const source = typeof nested === "object" && nested !== null && !Array.isArray(nested) ? nested : typeof record.providers === "object" || typeof record.models === "object" ? record : void 0;
+  const providers = subscriptionRecord(source?.providers) ?? subscriptionRecord(record.providerSubscriptions);
+  const models = subscriptionRecord(source?.models) ?? subscriptionRecord(record.modelSubscriptions);
+  if (!providers && !models) return void 0;
+  return {
+    ...providers ? { providers } : {},
+    ...models ? { models } : {}
+  };
+}
+function lookupSubscription(list, key) {
+  if (!list) return void 0;
+  const wanted = key.toLowerCase();
+  for (const [candidate, value] of Object.entries(list)) {
+    if (candidate.toLowerCase() === wanted) return [...new Set(value.map((id) => id.trim()).filter((id) => id !== ""))];
+  }
+  return void 0;
+}
+function subscriptionsForModel(input, options = {}) {
+  const model = normalizedModelIdentity(input);
+  if (!model) return [];
+  const provider = model.providerID.toLowerCase();
+  const mapping = options.mapping;
+  if (mapping?.models && model.modelID !== null) {
+    const base = `${provider}/${model.modelID.toLowerCase()}`;
+    const keys = model.variant ? [`${base}#${model.variant.toLowerCase()}`, base] : [base];
+    for (const key of keys) {
+      const configured = lookupSubscription(mapping.models, key);
+      if (configured !== void 0) return configured;
+    }
+  }
+  if (mapping?.providers) {
+    const configured = lookupSubscription(mapping.providers, provider);
+    if (configured !== void 0) return configured;
+  }
+  const providerIDs = widgetProviderIDs(options.providerIDs);
+  if (matchesWidgetProvider(provider, providerIDs)) return ["zai"];
+  if (provider === "opencode-go") return ["go"];
+  if (provider === "openai" || provider === "chatgpt" || provider === "codex" || provider === "chatgpt-codex") return ["gpt"];
+  if (provider === "claude-agent" || provider === "anthropic" || provider === "claude") return ["claude"];
+  return [];
+}
+function formatRate(perHour) {
+  if (perHour === null || !Number.isFinite(perHour)) return null;
+  if (perHour === 0) return "0%/h";
+  const abs = Math.abs(perHour);
+  if (abs < 0.01) return "<0.01%/h";
+  if (abs < 1) return `${perHour.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}%/h`;
+  if (abs < 10) return `${perHour.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}%/h`;
+  return `${perHour.toFixed(1)}%/h`;
+}
+var init_hubDisplay = __esm({
+  "hubDisplay.ts"() {
     "use strict";
     init_usage();
-    HOUR_MS = 36e5;
-    DAY_MS = 24 * HOUR_MS;
-    MAX_HISTORY_AGE_MS = 7 * DAY_MS;
-    RECENT_RATE_LOOKBACK_MS = 2 * HOUR_MS;
-    MIN_RATE_SPAN_MS = 5 * 6e4;
   }
 });
 
@@ -250,6 +297,9 @@ function toneFor(remaining, limited = false) {
   if (remaining < 50) return "warning";
   return "success";
 }
+function toneColor(tone) {
+  return tone === "danger" ? "status-danger" : tone === "warning" ? "status-warning" : "status-success";
+}
 function pct(value) {
   return `${Math.round(value)}% left`;
 }
@@ -265,12 +315,45 @@ function rateHoverLine(window, now) {
   if (window.rollingUncertainty) parts.push("rolling window, estimate only");
   return parts.length > 0 ? parts.join(" \xB7 ") : null;
 }
+function peakBadge(peak) {
+  if (!peak) return "";
+  if (peak.status === "peak") return "peak";
+  if (peak.status === "near-peak") return "peak soon";
+  if (peak.status === "mixed") return "peak varies";
+  return "";
+}
+function peakHoverLines(sub) {
+  const peak = sub.peak;
+  if (!peak) return [];
+  const lines = [];
+  if (peak.status === "mixed") {
+    lines.push("Peak: varies by model");
+    for (const model of peak.models) {
+      const next2 = model.nextChangeInMinutes !== null ? ` \xB7 next change in ${model.nextChangeInMinutes}m` : "";
+      lines.push(`${model.model.split("/").pop()}: ${model.phase === "unknown" ? "no confirmed schedule" : model.label}${next2}`);
+    }
+    return lines;
+  }
+  const next = peak.nextChangeInMinutes !== null ? ` \xB7 next change in ${peak.nextChangeInMinutes}m` : "";
+  lines.push(`Peak: ${peak.status === "unknown" ? "no confirmed schedule (not assumed off-peak)" : peak.label}${next}`);
+  if (peak.status === "peak" || peak.status === "near-peak") lines.push(peak.advice);
+  return lines;
+}
 function hoverDetail(sub, now) {
   const lines = [sub.name];
+  const { outer, inner } = ringWindows(sub.windows);
+  const weeklyExhausted = outer !== null && (outer.limited || outer.remainingPercent <= 0);
+  const shortSuppressed = inner !== null && weeklyExhausted;
   for (const window of sub.windows) {
     if (window.displayOnly || window.kind === "mcp" || sub.id === "zai" && window.id === "monthly") continue;
-    lines.push(`${window.label || window.id} ${pct(window.limited ? 0 : window.remainingPercent)} \xB7 ${countdown(window.resetAt, now)} \xB7 ${paceWords(window.pace)}`);
+    if (shortSuppressed && inner !== null && window.id === inner.id && window.kind === inner.kind) continue;
+    const effective = window.effectiveRemainingPercent;
+    const suffix = effective !== void 0 && effective !== null && window.peakMultiplier !== null && window.peakMultiplier !== void 0 && window.peakMultiplier > 1 ? ` \xB7 effective ${Math.round(effective)}% at ${window.peakMultiplier}\xD7 burn` : "";
+    const pace = weeklyExhausted && outer !== null && window.id === outer.id && window.kind === outer.kind ? "limited" : window.pace;
+    lines.push(`${window.label || window.id} ${pct(window.limited ? 0 : window.remainingPercent)} \xB7 ${countdown(window.resetAt, now)} \xB7 ${paceWords(pace)}${suffix}`);
   }
+  if (shortSuppressed) lines.push("5h hidden while weekly is exhausted");
+  lines.push(...peakHoverLines(sub));
   const binding = sub.windows.filter((w) => !w.displayOnly && w.kind === "coding").sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
   if (binding) {
     const rates = rateHoverLine(binding, now);
@@ -286,6 +369,14 @@ function cardFor(sub, now) {
   if (!outer && !inner) return null;
   const weeklyRemaining = outer ? outer.limited ? 0 : outer.remainingPercent : 0;
   const shortRemaining = inner ? inner.limited ? 0 : inner.remainingPercent : 0;
+  const weeklyExhausted = outer !== null && (outer.limited || outer.remainingPercent <= 0);
+  const shortSuppressed = inner !== null && weeklyExhausted;
+  const shortVisible = inner !== null && !weeklyExhausted;
+  const shortHiddenReason = shortVisible ? null : shortSuppressed ? "suppressed" : "unavailable";
+  const weeklyPace = weeklyExhausted ? "limited" : outer?.pace ?? "unknown";
+  const weeklyGlyph = outer ? ringGlyph(weeklyRemaining) : "\xB7";
+  const shortGlyph = inner ? ringGlyph(shortRemaining) : "\xB7";
+  const rings2 = outer && inner && shortVisible ? `${weeklyGlyph}${shortGlyph}${paceMarker(inner.pace)}` : outer && shortSuppressed ? `${weeklyGlyph}${paceMarker(weeklyPace)}` : outer && !inner ? `${weeklyGlyph}\xB7${paceMarker(weeklyPace)}` : !outer && inner ? `\xB7${shortGlyph}${paceMarker(inner.pace)}` : `${weeklyGlyph}${shortGlyph}${paceMarker(inner?.pace ?? outer?.pace ?? "unknown")}`;
   const monthly = sub.windows.find((window) => window.id === "monthly" && !window.displayOnly);
   const monthlyTone = toneFor(monthly ? monthly.limited ? 0 : monthly.remainingPercent : null, monthly?.limited === true);
   return {
@@ -295,12 +386,17 @@ function cardFor(sub, now) {
     shortRemaining,
     weeklyPresent: outer !== null,
     shortPresent: inner !== null,
+    weeklyExhausted,
+    shortSuppressed,
+    shortVisible,
+    shortHiddenReason,
+    weeklyLabel: outer?.label || "Weekly",
     shortLabel: inner?.label || "5h",
-    weeklyCue: outer ? paceCue(outer.pace) : "\u2014",
+    weeklyCue: outer ? paceCue(weeklyPace) : "\u2014",
     shortCue: inner ? paceCue(inner.pace) : "\u2014",
-    weeklyPace: outer?.pace ?? "unknown",
+    weeklyPace,
     shortPace: inner?.pace ?? "unknown",
-    rings: `${outer && weeklyRemaining !== null ? ringGlyph(weeklyRemaining) : "\xB7"}${inner && shortRemaining !== null ? ringGlyph(shortRemaining) : "\xB7"}${paceMarker(inner?.pace ?? outer?.pace ?? "unknown")}`,
+    rings: rings2,
     monthlyShort: monthly && sub.id === "go" ? `Monthly ${pct(monthly.limited ? 0 : monthly.remainingPercent)}` : null,
     monthlyRemaining: monthly && sub.id === "go" ? monthly.limited ? 0 : monthly.remainingPercent : null,
     monthlyTone,
@@ -308,13 +404,18 @@ function cardFor(sub, now) {
     partial: !hasRequiredWindows(sub),
     ageText: sub.stale ? `${formatAge(sub.fetchedAt, now)} \xB7 last reading` : "",
     hover: hoverDetail(sub, now),
-    tone: toneFor(Math.min(outer ? weeklyRemaining : 100, inner ? shortRemaining : 100), outer?.limited === true || inner?.limited === true)
+    tone: toneFor(
+      Math.min(outer ? weeklyRemaining : 100, shortVisible && inner ? shortRemaining : 100),
+      weeklyExhausted || outer?.limited === true || shortVisible && inner?.limited === true
+    ),
+    peakBadge: peakBadge(sub.peak),
+    ...sub.peak ? { peakSummary: sub.peak } : {}
   };
 }
 function hubCards(snapshot, now) {
   if (!snapshot) return [];
   const cards = [];
-  for (const id of ["zai", "go", "gpt"]) {
+  for (const id of ["zai", "go", "gpt", "claude"]) {
     const sub = snapshot.subscriptions.find((candidate) => candidate.id === id);
     const card = sub ? cardFor(sub, now) : null;
     if (card) cards.push(card);
@@ -325,14 +426,19 @@ function unavailableLines(snapshot) {
   if (!snapshot) return [];
   const lines = [];
   for (const sub of snapshot.subscriptions) {
-    if (sub.id !== "gpt" && sub.id !== "zai" && sub.id !== "go") continue;
+    if (sub.id !== "gpt" && sub.id !== "zai" && sub.id !== "go" && sub.id !== "claude") continue;
     if (sub.status === "ok" && (ringWindows(sub.windows).outer || ringWindows(sub.windows).inner)) continue;
-    const transient = /temporarily/.test(sub.error ?? "");
+    const transient = /temporarily|stale/.test(sub.error ?? "");
     const suffix = transient ? "temporarily unavailable" : "unavailable";
     if (sub.id === "gpt") {
       lines.push({
         text: `GPT quota ${suffix}`,
         tooltip: transient ? "Could not load ChatGPT / Codex quota right now; try again after the cooldown" : "Check that Codex CLI is installed and signed in with ChatGPT"
+      });
+    } else if (sub.id === "claude") {
+      lines.push({
+        text: `Claude quota ${suffix}`,
+        tooltip: transient ? "Claude Code statusLine reading is stale or unavailable; Claude models fall back to explicit unknown quota" : "Enable claudeUsage for this folder and configure the opt-in Claude Code statusLine bridge"
       });
     } else {
       lines.push({
@@ -352,77 +458,99 @@ function hubHeaderText(snapshot, now) {
   const suffix = cards.length > 0 && cards.every((card) => card.stale) ? " \xB7 last reading" : "";
   return `Model Hub \xB7 ${formatAge(newest, now)}${suffix}`;
 }
+function cardShortName(card) {
+  return card.id === "zai" ? "Z.AI" : card.id === "go" ? "Go" : card.id === "gpt" ? "GPT" : card.id === "claude" ? "Claude" : card.name;
+}
 function hubPillText(snapshot, now) {
   if (snapshot === null) return "Loading\u2026";
   const cards = hubCards(snapshot, now);
   if (cards.length === 0) return "Quota unavailable";
   return cards.map((card) => {
-    const short = card.name === "Z.AI Coding Plan" ? "Z.AI" : card.name === "OpenCode Go" ? "Go" : "GPT";
+    const short = cardShortName(card);
     const values = [
       card.weeklyPresent ? card.weeklyRemaining : null,
-      card.shortPresent ? card.shortRemaining : null,
+      card.shortVisible ? card.shortRemaining : null,
       card.monthlyRemaining
     ].filter((value) => value !== null);
-    return `${short} ${Math.round(Math.min(...values, 100))}%`;
+    return `${short} ${Math.round(Math.min(...values, 100))}%${card.peakBadge ? ` (${card.peakBadge})` : ""}`;
   }).join(" \xB7 ");
+}
+function neutralReasonText(reason) {
+  switch (reason) {
+    case "loading":
+      return "loading usage\u2026";
+    case "excluded":
+      return "current model subscription excluded by policy";
+    case "unavailable":
+      return "current model quota unavailable";
+    case "no-reading":
+      return "no quota window for current model";
+    default:
+      return "no subscription mapped to current model";
+  }
+}
+function hubFocus(snapshot, now, model, options = {}) {
+  const subscriptionIDs = subscriptionsForModel(model, options);
+  if (subscriptionIDs.length === 0) {
+    return { reason: "unmapped", card: null, subscriptionIDs, neutral: true };
+  }
+  if (snapshot === null) {
+    return { reason: "loading", card: null, subscriptionIDs, neutral: true };
+  }
+  const cards = hubCards(snapshot, now);
+  for (const id of subscriptionIDs) {
+    const card = cards.find((candidate) => candidate.id === id);
+    if (card) return { reason: "focused", card, subscriptionIDs, neutral: false };
+  }
+  let excluded = false;
+  let readable = false;
+  for (const id of subscriptionIDs) {
+    const sub = snapshot.subscriptions.find((candidate) => candidate.id === id);
+    if (!sub) continue;
+    if (/excluded/i.test(sub.error ?? "")) excluded = true;
+    if (sub.status === "ok" && (sub.windows ?? []).length > 0) readable = true;
+  }
+  const reason = excluded ? "excluded" : readable ? "no-reading" : "unavailable";
+  return { reason, card: null, subscriptionIDs, neutral: true };
+}
+function focusSummary(card) {
+  const candidates = [];
+  if (card.weeklyPresent) candidates.push({ label: card.weeklyLabel, value: card.weeklyRemaining });
+  if (card.shortVisible) candidates.push({ label: card.shortLabel, value: card.shortRemaining });
+  if (candidates.length === 0) {
+    return card.monthlyRemaining !== null ? `Monthly ${Math.round(card.monthlyRemaining)}%` : "quota unavailable";
+  }
+  const tightest = candidates.reduce((best, next) => next.value < best.value ? next : best);
+  return `${tightest.label} ${Math.round(tightest.value)}%`;
+}
+function focusedPillText(card) {
+  const values = [
+    card.weeklyPresent ? card.weeklyRemaining : null,
+    card.shortVisible ? card.shortRemaining : null,
+    card.monthlyRemaining
+  ].filter((value2) => value2 !== null);
+  const value = values.length > 0 ? Math.round(Math.min(...values, 100)) : 0;
+  return `${cardShortName(card)} ${value}%${card.peakBadge ? ` (${card.peakBadge})` : ""}`;
 }
 var init_hubFormat = __esm({
   "hubFormat.ts"() {
     "use strict";
-    init_hub();
-    init_usage();
-  }
-});
-
-// gui/src/format.ts
-function hostResetNames(date) {
-  return {
-    clock: (epochMs) => date(epochMs, "time"),
-    weekday: (epochMs) => WEEKDAYS[new Date(epochMs).getDay()],
-    date: (epochMs) => date(epochMs, "monthDay")
-  };
-}
-function percent(usedPercent) {
-  return String(Math.round(usedPercent));
-}
-function toneOf(window) {
-  const tone = remainingTone(window.remainingPercent);
-  return tone === "error" ? "danger" : tone;
-}
-function toneColor(tone) {
-  if (tone === "warning") return "status-warning";
-  return tone === "danger" ? "status-danger" : "status-success";
-}
-function resetText(names, window, now) {
-  return window.resetAt === null ? "no reset time" : formatResetWith(names, window.resetAt, now);
-}
-function summarize(snapshot, names, now) {
-  if (!snapshot.ok) return snapshot.error ?? "usage unavailable";
-  return snapshot.windows.length > 0 ? snapshot.windows.map(
-    (window) => `${window.label} ${percent(window.usedPercent)}% used${window.resetAt !== null ? `, resets ${formatResetWith(names, window.resetAt, now)}` : ""}`
-  ).join(" \xB7 ") : "no quota windows reported";
-}
-function readingAge(snapshot, refreshing, now) {
-  if (snapshot === null || !snapshot.ok) return void 0;
-  return refreshing ? "refreshing\u2026" : formatAge(snapshot.fetchedAt, now);
-}
-var init_format = __esm({
-  "gui/src/format.ts"() {
-    "use strict";
+    init_hubDisplay();
     init_usage();
   }
 });
 
 // gui/src/hubViews.ts
-function hasHubToShow(hub) {
-  return hub === null || hub.subscriptions.length > 0;
+function resolveHubFocus(hub, now, options) {
+  return options.focus ?? hubFocus(hub, now, options.model, { providerIDs: options.providerIDs, mapping: options.mapping });
 }
 function rings(ui2, card, size) {
   const inner = Math.round(size * 0.34) * 2;
   const inset = (size - inner) / 2;
   return ui2.box({ w: size, h: size, opacity: card.stale ? 0.55 : 1 }, [
     ...card.weeklyPresent ? [ui2.progressCircle({ size, strokeWidth: 1.05, percentage: card.weeklyRemaining, progress: WEEK, track: "surface-3" })] : [],
-    ...card.shortPresent ? [ui2.progressCircle({
+    // Weekly exhausted: no inner ring at all (not an unavailable/empty ring).
+    ...card.shortVisible ? [ui2.progressCircle({
       size: inner,
       strokeWidth: 1.45,
       percentage: card.shortRemaining,
@@ -443,6 +571,12 @@ function amount(ui2, value, pace) {
     color: urgent ? "status-danger" : value === null ? "text-weaker" : "text-chrome"
   });
 }
+function shortAmount(ui2, card) {
+  if (card.shortSuppressed) {
+    return ui2.text("", { size: 13, tabular: true, h: 20, textAlign: "center" });
+  }
+  return amount(ui2, card.shortVisible ? card.shortRemaining : null, card.shortPace);
+}
 function comparison(ui2, cards, narrow) {
   const monthly = cards.some((card) => card.monthlyRemaining !== null);
   const size = narrow ? 56 : cards.length > 2 ? 72 : 80;
@@ -460,12 +594,13 @@ function comparison(ui2, cards, narrow) {
   return ui2.row({ align: "start", justify: "center" }, [
     labels,
     ...cards.map((card) => {
-      const name = card.id === "zai" ? "Z.AI" : card.id === "gpt" ? "GPT" : card.id === "go" ? "Go" : card.name;
+      const name = card.id === "zai" ? "Z.AI" : card.id === "go" ? "Go" : card.id === "gpt" ? "GPT" : card.id === "claude" ? "Claude" : card.name;
+      const label = card.peakBadge ? `${name} \xB7 ${card.peakBadge}` : name;
       return ui2.col({ key: `model-hub-${card.id}`, w: width, gap: 6, help: card.hover }, [
         ui2.row({ justify: "center" }, [rings(ui2, card, size)]),
-        ui2.text(name, { ...NAME, h: 20 }),
+        ui2.text(label, { ...NAME, h: 20 }),
         amount(ui2, card.weeklyPresent ? card.weeklyRemaining : null, card.weeklyPace),
-        amount(ui2, card.shortPresent ? card.shortRemaining : null, card.shortPace),
+        shortAmount(ui2, card),
         ...monthly ? [amount(ui2, card.monthlyRemaining)] : [],
         ...card.ageText ? [ui2.text(card.ageText, { ...SUBTITLE, textAlign: "center", wrap: true })] : []
       ]);
@@ -473,14 +608,30 @@ function comparison(ui2, cards, narrow) {
   ]);
 }
 function buildHubHeaderItem(ui2, hub, now, input) {
-  const card = hubCards(hub, now)[0];
-  const hover = card ? `${card.hover}${card.ageText ? `
-${card.ageText}` : ""}` : hub === null ? "Loading\u2026" : "Quota unavailable";
-  const label = `Model Hub \xB7 ${hover.replace(/\n/g, " \xB7 ")}`;
-  const children = card ? [
-    rings(ui2, card, 28),
-    ...input.compact || !card.shortPresent ? [] : [ui2.text(`5h ${Math.round(card.shortRemaining)}%`, { size: 12, tabular: true, color: "text-muted", noWrap: true })]
-  ] : [ui2.text("Hub", { size: 12, color: "text-weaker", noWrap: true })];
+  const focus = resolveHubFocus(hub, now, input);
+  const card = focus.card;
+  let hover;
+  let label;
+  const children = [];
+  if (card) {
+    hover = `${card.hover}${card.ageText ? `
+${card.ageText}` : ""}`;
+    label = `Model Hub \xB7 ${card.name} \xB7 ${hover.replace(/\n/g, " \xB7 ")}`;
+    children.push(rings(ui2, card, 28));
+    if (!input.compact) {
+      children.push(ui2.text(focusSummary(card), {
+        size: 12,
+        tabular: true,
+        noWrap: true,
+        color: toneColor(card.tone)
+      }));
+    }
+  } else {
+    const reason = neutralReasonText(focus.reason);
+    hover = `Model Hub \xB7 ${reason}`;
+    label = hover;
+    children.push(ui2.text("Model Hub", { size: 12, color: "text-weaker", noWrap: true }));
+  }
   return ui2.row({ align: "center" }, [
     ui2.row(
       {
@@ -542,8 +693,22 @@ function buildHubDetails(ui2, model, now, input) {
     ])
   ]);
 }
-function buildHubPillView(hub, now) {
-  return { icon: "ring", label: hubPillText(hub, now), title: hubHeaderText(hub, now) };
+function buildHubPillView(hub, now, model, options = {}) {
+  const focus = resolveHubFocus(hub, now, { ...options, model });
+  if (focus.card) {
+    const card = focus.card;
+    return {
+      icon: "ring",
+      tone: card.tone,
+      label: focusedPillText(card),
+      title: `Model Hub \xB7 ${card.name} \xB7 ${focusSummary(card)}`
+    };
+  }
+  return {
+    icon: "ring",
+    label: "Model Hub",
+    title: `Model Hub \xB7 ${neutralReasonText(focus.reason)}`
+  };
 }
 var CARD, TITLE, SUBTITLE, NAME, LABEL, WEEK, SHORT;
 var init_hubViews = __esm({
@@ -604,6 +769,8 @@ function createUsageModel(ctx, hooks) {
   let cadenceTimer;
   let disposed = false;
   const shown = () => Object.keys(surfaces).length > 0;
+  const legacyShown = () => Object.keys(surfaces).some((surface) => surface === "legacy-header" || surface === "legacy-pill");
+  const hubShown = () => Object.keys(surfaces).some((surface) => surface === "hub-header" || surface === "hub-pill");
   const cooldownSeconds = () => Math.max(0, Math.ceil((hubBackoff.nextAt - System.Now()) / 1e3));
   function cancel(handle) {
     if (handle === void 0) return;
@@ -716,7 +883,7 @@ function createUsageModel(ctx, hooks) {
   function reschedule() {
     cancel(chaseTimer);
     chaseTimer = void 0;
-    if (!shown()) return;
+    if (!shown() || !legacyShown()) return;
     const current = snapshot;
     if (current === null || !current.ok) return;
     const now = System.Now();
@@ -740,8 +907,8 @@ function createUsageModel(ctx, hooks) {
     cadenceTimer = task.delay(PERIODIC_REFRESH_S, () => {
       cadenceTimer = void 0;
       if (disposed || !shown()) return;
-      void refresh(false);
-      void refreshHub(false);
+      if (legacyShown()) void refresh(false);
+      if (hubShown()) void refreshHub(false);
       syncCadence();
     });
   }
@@ -789,8 +956,8 @@ function createUsageModel(ctx, hooks) {
     if (!up || disposed) return;
     changed.Fire();
     if (shown()) {
-      void refresh(false);
-      void refreshHub(false);
+      if (legacyShown()) void refresh(false);
+      if (hubShown()) void refreshHub(false);
     }
   });
   task.spawn(async () => {
@@ -841,137 +1008,6 @@ var init_model = __esm({
   }
 });
 
-// gui/src/views.ts
-function hasToShow(snapshot) {
-  return snapshot === null || !snapshot.ok || snapshot.windows.length > 0;
-}
-function buildHeaderItem(ui2, snapshot, names, now, input) {
-  const tightest = snapshot !== null && snapshot.ok ? tightestWindow(snapshot.windows) : void 0;
-  const tone = tightest === void 0 ? void 0 : toneOf(tightest);
-  const label = snapshot === null ? "Z.AI Coding Plan: loading usage\u2026" : `Z.AI Coding Plan: ${summarize(snapshot, names, now)}`;
-  const hint = tightest === void 0 ? "Z.AI Coding Plan" : input.compact ? `${tightest.label} ${percent(tightest.usedPercent)}% used \xB7 ${resetText(names, tightest, now)}` : "Z.AI Coding Plan \xB7 click for details";
-  const children = [];
-  if (snapshot === null) {
-    children.push(ui2.loader({ size: 16 }));
-    if (!input.compact) children.push(ui2.text("loading usage\u2026", CHIP_TEXT, { color: "text-muted" }));
-  } else if (!snapshot.ok || tightest === void 0 || tone === void 0) {
-    children.push(ui2.progressCircle({ percentage: 0, ...RING, progress: "icon-weaker" }));
-    if (!input.compact) children.push(ui2.text("usage unavailable", CHIP_TEXT, { color: "text-muted" }));
-  } else {
-    children.push(ui2.progressCircle({ percentage: tightest.usedPercent, ...RING, progress: toneColor(tone) }));
-    if (input.compact) {
-      children.push(ui2.text(`${percent(tightest.usedPercent)}%`, CHIP_TEXT, { color: toneColor(tone), tabular: true }));
-    } else {
-      children.push(
-        ui2.text(tightest.label, CHIP_TEXT),
-        ui2.text(`${percent(tightest.usedPercent)}% used`, CHIP_TEXT, { color: toneColor(tone), tabular: true }),
-        ui2.text(`\xB7 ${resetText(names, tightest, now)}`, CHIP_TEXT, { color: "text-muted" })
-      );
-    }
-  }
-  return ui2.row({ align: "center" }, [
-    ui2.row(
-      {
-        key: input.key,
-        gap: 6,
-        px: 8,
-        h: 28,
-        radius: 6,
-        align: "center",
-        hover: "surface-hover",
-        press: "surface-press",
-        role: "button",
-        focusable: true,
-        label,
-        help: hint,
-        onPress: input.open
-      },
-      children
-    )
-  ]);
-}
-function buildWindowRow(ui2, names, now, window) {
-  return ui2.col({ key: `zai-usage-window-${window.id}`, gap: 2 }, [
-    ui2.row({ gap: 8, align: "center" }, [
-      ui2.text(window.label, { size: 12, color: "text-muted", w: 52, noWrap: true }),
-      ui2.row({ grow: 1, h: 6, radius: 3, fill: "surface-4", clip: true }, [
-        ui2.box({ h: 6, grow: Math.max(window.usedPercent, 1e-4), fill: toneColor(toneOf(window)) }),
-        ui2.box({ h: 6, grow: Math.max(100 - window.usedPercent, 1e-4) })
-      ]),
-      ui2.text(`${percent(window.usedPercent)}% used`, { size: 13, weight: "medium", tabular: true })
-    ]),
-    ui2.row({ gap: 8 }, [
-      ui2.box({ w: 52 }),
-      ui2.text(`resets ${resetText(names, window, now)}`, { size: 11, color: "text-muted" })
-    ])
-  ]);
-}
-function buildDetails(ui2, model, names, now, input) {
-  const latest = model.snapshot();
-  const refreshing = model.refreshing();
-  const refreshError = model.refreshError();
-  const peak = peakStatus(now);
-  const age = readingAge(latest, refreshing, now);
-  const head = latest !== null && latest.ok && age !== void 0 ? `${latest.level !== "" ? `${latest.level.toUpperCase()} plan` : "coding plan"} \xB7 ${age}` : latest === null ? "loading usage\u2026" : "usage unavailable";
-  const body = [];
-  if (latest === null || !latest.ok) {
-    body.push(ui2.text(latest?.error ?? "waiting for the first reading\u2026", FAILURE));
-  } else {
-    if (latest.windows.length === 0) body.push(ui2.text("no quota windows reported", NOTE));
-    if (refreshError !== void 0) body.push(ui2.text(`last refresh failed: ${refreshError}`, FAILURE));
-    for (const window of latest.windows) body.push(buildWindowRow(ui2, names, now, window));
-  }
-  const failed = latest?.ok === false || refreshError !== void 0;
-  const actions = [
-    ui2.button({
-      key: "zai-usage-refresh",
-      text: failed ? "Retry" : "Refresh",
-      variant: "neutral",
-      size: "small",
-      loading: refreshing,
-      onPress: () => void model.refresh(true, input.at)
-    })
-  ];
-  if (input.close !== void 0) {
-    const close = input.close;
-    actions.push(ui2.button({ key: "zai-usage-close", text: "Close", variant: "ghost", size: "small", onPress: close }));
-  }
-  return ui2.box(CARD2, [
-    ui2.col({ pad: 10, gap: 8 }, [
-      ui2.col({ gap: 2 }, [
-        ui2.text("Z.AI Coding Plan", { size: 13, weight: "medium" }),
-        ui2.row({ gap: 4 }, [
-          ui2.text(head, { size: 11, color: "text-muted", noWrap: true }),
-          ui2.text(`\xB7 ${peak.label}`, { size: 11, color: peak.peak ? "status-warning" : "status-success", noWrap: true })
-        ])
-      ]),
-      ...body,
-      ui2.row({ gap: 8, justify: "end" }, actions)
-    ])
-  ]);
-}
-function buildPillView(snapshot, names, now) {
-  if (snapshot === null) return { icon: "ring", label: "loading usage\u2026", title: "Z.AI Coding Plan: loading usage\u2026" };
-  if (!snapshot.ok) return { icon: "ring", label: "usage unavailable", title: `Z.AI Coding Plan: ${snapshot.error ?? ""}` };
-  const tightest = tightestWindow(snapshot.windows);
-  if (tightest === void 0) return void 0;
-  const label = `${tightest.label} ${percent(tightest.usedPercent)}% used \xB7 ${resetText(names, tightest, now)}`;
-  return { icon: "ring", tone: toneOf(tightest), label, title: `Z.AI Coding Plan: ${label}` };
-}
-var CHIP_TEXT, NOTE, FAILURE, RING, CARD2;
-var init_views = __esm({
-  "gui/src/views.ts"() {
-    "use strict";
-    init_usage();
-    init_format();
-    CHIP_TEXT = { size: 13, noWrap: true };
-    NOTE = { size: 12, color: "text-muted" };
-    FAILURE = { size: 12, color: "status-danger" };
-    RING = { size: 16, strokeWidth: 2 };
-    CARD2 = { radius: 12, border: "border-weak", fill: "surface-1", shadow: "floating" };
-  }
-});
-
 // gui/src/setup.ts
 var setup_exports = {};
 __export(setup_exports, {
@@ -985,8 +1021,8 @@ function setup(ctx, ui2) {
   const Toast = ctx.GetService("Toast");
   const I18n = ctx.GetService("I18n");
   const System = ctx.GetService("System");
-  const names = hostResetNames((epochMs, style) => I18n.Date(epochMs, style));
-  const providerIDs = widgetProviderIDs(ctx.options?.providerIDs);
+  const providerIDs = ctx.options?.providerIDs;
+  const mapping = readSubscriptionMapping(ctx.options);
   const model = createUsageModel(ctx, {
     onWarning: (warning) => {
       const restored = warning.kind === "restored";
@@ -1002,33 +1038,39 @@ function setup(ctx, ui2) {
     const session = Sessions.Routed();
     return session === null || session === void 0 ? void 0 : session;
   }
-  function providerOf(sessionId) {
+  function modelOf(sessionId) {
     const session = routed();
     if (session !== void 0 && session.id === sessionId) {
-      const model2 = Composer.Model();
-      if (model2 !== null && model2 !== void 0) return model2.providerId;
+      const active = Composer.Model();
+      if (active !== null && active !== void 0) {
+        return { providerId: active.providerId, modelId: active.modelId, variant: active.variant ?? null };
+      }
     }
-    return Sessions.Get(sessionId)?.providerId;
+    const record = Sessions.Get(sessionId);
+    if (record === void 0 || record === null) return void 0;
+    return { providerId: record.providerId, modelId: record.modelId };
   }
-  const gated = (sessionId) => matchesWidgetProvider(providerOf(sessionId), providerIDs);
+  function modelKey(sessionId) {
+    const active = modelOf(sessionId);
+    if (active === void 0) return "";
+    return `${active.providerId ?? ""}/${active.modelId ?? ""}#${active.variant ?? ""}`;
+  }
   function askFor(sessionId, directory) {
     const session = Sessions.Get(sessionId);
     return { directory: directory ?? session?.directory, server: session?.serverId };
   }
   function headerOnScreen(sessionId, active) {
-    return sessionId !== void 0 && active === true && !Layout.Narrow() && gated(sessionId);
-  }
-  function pillOnScreen(sessionId) {
-    return sessionId !== void 0 && Layout.Narrow() && gated(sessionId);
+    return sessionId !== void 0 && active === true && !Layout.Narrow();
   }
   let headerDrawn = false;
-  function closeIfGone() {
-    if (!Popover.IsOpen(POPOVER_ID)) return;
+  function closeHubIfGone() {
+    if (!Popover.IsOpen(HUB_POPOVER_ID)) return;
     const session = routed();
-    const hangs = session !== void 0 && headerDrawn && gated(session.id) && !Layout.Narrow() && hasToShow(model.snapshot());
+    const hangs = session !== void 0 && headerDrawn && !Layout.Narrow();
     if (!hangs) Popover.Close();
   }
-  model.changed.Connect(closeIfGone);
+  model.changed.Connect(closeHubIfGone);
+  Sessions.RoutedChanged.Connect(closeHubIfGone);
   let lastGate;
   let lastRoute;
   const gating = ctx.CreateSignal();
@@ -1036,22 +1078,25 @@ function setup(ctx, ui2) {
     const session = routed();
     const route = session?.id;
     if (route !== lastRoute) {
+      const firstRoute = lastRoute === void 0;
       lastRoute = route;
-      model.hide();
-      headerDrawn = false;
-      closeIfGone();
+      if (!firstRoute) {
+        model.hide();
+        headerDrawn = false;
+        closeHubIfGone();
+      }
     }
-    const gate = session === void 0 ? "" : `${route}:${providerOf(session.id) ?? ""}:${session.directory}`;
+    const gate = session === void 0 ? "" : `${route}:${modelKey(session.id)}:${session.directory}`;
     if (gate === lastGate) return;
     lastGate = gate;
     gating.Fire();
-    closeIfGone();
+    closeHubIfGone();
   }
   Sessions.RoutedChanged.Connect(regate);
   Sessions.Changed.Connect(regate);
   Composer.PickerChanged.Connect(regate);
   ctx.AddSlot({
-    id: "usage",
+    id: "model-hub",
     at: "session.header",
     // After the app's own context indicator (order 10).
     order: 20,
@@ -1059,115 +1104,24 @@ function setup(ctx, ui2) {
       const sessionId = props.sessionId;
       if (sessionId === void 0 || !headerOnScreen(sessionId, props.active)) {
         headerDrawn = false;
-        model.hide("legacy-header");
-        task.defer(closeIfGone);
-        return null;
-      }
-      const at = askFor(sessionId, props.directory);
-      model.show("legacy-header", `${sessionId}:${at.directory ?? ""}`, at);
-      const snapshot = model.snapshot();
-      if (!hasToShow(snapshot)) {
-        headerDrawn = false;
-        task.defer(closeIfGone);
-        return null;
-      }
-      headerDrawn = true;
-      const key = `zai-usage-${sessionId}`;
-      const version = `${props.compact === true}:${model.changed.Version()}:${model.clock.Version()}:${I18n.Locale().id}`;
-      return view.Memo(
-        `${key}:item`,
-        version,
-        () => buildHeaderItem(ui2, snapshot, names, System.Now(), {
-          key,
-          compact: props.compact === true,
-          open: () => Popover.Toggle({
-            id: POPOVER_ID,
-            anchorKey: key,
-            triggerKey: key,
-            side: "bottom",
-            align: "end",
-            data: { directory: at.directory, server: at.server }
-          })
-        })
-      );
-    }
-  });
-  ctx.AddPopover({
-    id: POPOVER_ID,
-    title: "Z.AI Coding Plan",
-    width: 300,
-    render: (view, popoverProps) => {
-      const data = popoverProps.data;
-      const at = data === void 0 ? void 0 : { directory: data.directory, server: data.server };
-      const version = `${model.changed.Version()}:${model.clock.Version()}:${at?.directory ?? ""}:${at?.server ?? ""}:${I18n.Locale().id}`;
-      return view.Memo(
-        "zai-usage-popover",
-        version,
-        () => buildDetails(ui2, model, names, System.Now(), { at, close: () => Popover.Close() })
-      );
-    }
-  });
-  ctx.AddComposerPill({
-    id: "usage",
-    show: (props) => {
-      if (!pillOnScreen(props.sessionId)) {
-        model.hide("legacy-pill");
-        return void 0;
-      }
-      const at = askFor(props.sessionId, props.directory);
-      model.show("legacy-pill", `${props.sessionId}:${at.directory ?? ""}`, at);
-      return buildPillView(model.snapshot(), names, System.Now());
-    },
-    // The host owns the capsule and the menu's frame; everything inside is the details.
-    renderMenu: (view, props) => {
-      const at = askFor(props.sessionId, props.directory);
-      const version = `${model.changed.Version()}:${model.clock.Version()}:${at.directory ?? ""}:${at.server ?? ""}:${I18n.Locale().id}`;
-      return view.Memo("zai-usage-pill-menu", version, () => buildDetails(ui2, model, names, System.Now(), { at }));
-    }
-  });
-  let hubDrawn = false;
-  function hubOnScreen(sessionId, active) {
-    return sessionId !== void 0 && active === true && !Layout.Narrow();
-  }
-  function closeHubIfGone() {
-    if (!Popover.IsOpen(HUB_POPOVER_ID)) return;
-    const session = routed();
-    const hangs = session !== void 0 && hubDrawn && !Layout.Narrow() && hasHubToShow(model.hub());
-    if (!hangs) Popover.Close();
-  }
-  model.changed.Connect(closeHubIfGone);
-  Sessions.RoutedChanged.Connect(closeHubIfGone);
-  ctx.AddSlot({
-    id: "model-hub",
-    at: "session.header",
-    // Beside the existing Z.AI usage item (order 20).
-    order: 21,
-    render: (view, props) => {
-      const sessionId = props.sessionId;
-      if (sessionId === void 0 || !hubOnScreen(sessionId, props.active)) {
-        hubDrawn = false;
         model.hide("hub-header");
         task.defer(closeHubIfGone);
         return null;
       }
       const at = askFor(sessionId, props.directory);
       model.show("hub-header", `${sessionId}:${at.directory ?? ""}`, at);
-      const hub = model.hub();
-      if (!hasHubToShow(hub)) {
-        hubDrawn = false;
-        model.hide("hub-header");
-        task.defer(closeHubIfGone);
-        return null;
-      }
-      hubDrawn = true;
+      headerDrawn = true;
       const key = `model-hub-${sessionId}`;
-      const version = `${props.compact === true}:${model.changed.Version()}:${model.clock.Version()}:${I18n.Locale().id}`;
+      const version = `${props.compact === true}:${modelKey(sessionId)}:${model.changed.Version()}:${model.clock.Version()}:${I18n.Locale().id}`;
       return view.Memo(
         `${key}:item`,
         version,
-        () => buildHubHeaderItem(ui2, hub, System.Now(), {
+        () => buildHubHeaderItem(ui2, model.hub(), System.Now(), {
           key,
           compact: props.compact === true,
+          model: modelOf(sessionId),
+          providerIDs,
+          mapping,
           open: () => Popover.Toggle({
             id: HUB_POPOVER_ID,
             anchorKey: key,
@@ -1208,27 +1162,12 @@ function setup(ctx, ui2) {
       const sessionId = props.sessionId;
       const at = askFor(sessionId, props.directory);
       model.show("hub-pill", `${sessionId}:${at.directory ?? ""}`, at);
-      return buildHubPillView(model.hub(), System.Now());
+      return buildHubPillView(model.hub(), System.Now(), modelOf(sessionId), { providerIDs, mapping });
     },
     renderMenu: (view, props) => {
       const at = askFor(props.sessionId, props.directory);
       const version = `${model.changed.Version()}:${model.clock.Version()}:${at.directory ?? ""}:${at.server ?? ""}:${I18n.Locale().id}`;
       return view.Memo("model-hub-pill-menu", version, () => buildHubDetails(ui2, model, System.Now(), { at, narrow: true }));
-    }
-  });
-  ctx.AddCommand({
-    id: "refresh",
-    title: "Z.AI usage: refresh now",
-    group: "Z.AI",
-    slash: { name: "zai-usage" },
-    run: async () => {
-      await model.refresh(true);
-      const latest = model.snapshot();
-      Toast.Show({
-        title: "Z.AI Coding Plan",
-        description: latest === null ? "no data" : summarize(latest, names, System.Now()),
-        variant: latest?.ok === true ? "success" : "error"
-      });
     }
   });
   ctx.AddCommand({
@@ -1257,17 +1196,14 @@ function setup(ctx, ui2) {
     }
   });
 }
-var POPOVER_ID, HUB_POPOVER_ID;
+var HUB_POPOVER_ID;
 var init_setup = __esm({
   "gui/src/setup.ts"() {
     "use strict";
-    init_usage();
     init_hubFormat();
-    init_format();
+    init_hubDisplay();
     init_hubViews();
     init_model();
-    init_views();
-    POPOVER_ID = "zai-usage";
     HUB_POPOVER_ID = "model-hub";
   }
 });

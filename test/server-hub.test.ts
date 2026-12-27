@@ -159,7 +159,7 @@ describe("actual request path: fake fetch + fake clock", () => {
     expect(attempts.zai).toBe(zai0 + 1)
     expect(attempts.limits).toBe(limits0 + 1)
     expect(attempts.gpt).toBeGreaterThan(0)
-    expect(hub.subscriptions.map((s) => s.id)).toEqual(["zai", "go", "gpt", "gemini"])
+    expect(hub.subscriptions.map((s) => s.id)).toEqual(["zai", "go", "gpt", "gemini", "claude"])
     const zai = hub.subscriptions[0]
     const go = hub.subscriptions[1]
     const gpt = hub.subscriptions[2]
@@ -317,6 +317,50 @@ describe("actual request path: fake fetch + fake clock", () => {
     expect(recoveredGpt.stale).toBe(false)
     expect(recoveredGpt.windows.map((w) => w.id)).toEqual(["5h"])
     expect(partial.subscriptions.find((s) => s.id === "go")!.stale).toBe(true) // Go still in its 10s? expired -> retried
+  })
+  test("GPT blocked permission keeps limited windows fresh; null permission is unavailable; weekly-only is partial", async () => {
+    limits = { body: limitsOK }
+    const resetSecs = Math.floor(clock / 1000)
+    const codexResult = (ordinaryUsageAllowed: boolean | null, primary: unknown, secondary: unknown) => ({
+      ordinaryUsageAllowed,
+      rateLimitsByLimitId: { codex: { limitId: "codex", primary, secondary } },
+    })
+    const both = () => ({
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: resetSecs + 3600 },
+      secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: resetSecs + 604800 },
+    })
+    gptResult = codexResult(false, both().primary, both().secondary)
+    const gpt0 = attempts.gpt
+    const limited = (await rpc.getHub({ force: true })) as HubSnapshot
+    expect(attempts.gpt).toBe(gpt0 + 1)
+    const limitedGpt = limited.subscriptions.find((s) => s.id === "gpt")!
+    expect(limitedGpt.status).toBe("ok")
+    expect(limitedGpt.stale).toBe(false)
+    expect(limitedGpt.windows.map((w) => w.id)).toEqual(["5h", "weekly"])
+    expect(limitedGpt.windows.every((w) => w.limited)).toBe(true)
+    expect(limitedGpt.error).toBeUndefined()
+    expect(headroomOf(limitedGpt)).toBe(0)
+
+    // Explicit null permission is unavailable, not healthy; last good stays only as stale.
+    gptResult = codexResult(null, both().primary, both().secondary)
+    const gpt1 = attempts.gpt
+    const unknown = (await rpc.getHub({ force: true })) as HubSnapshot
+    expect(attempts.gpt).toBe(gpt1 + 1)
+    const staleGpt = unknown.subscriptions.find((s) => s.id === "gpt")!
+    expect(staleGpt.stale).toBe(true)
+    expect(staleGpt.error).toContain("ordinary usage")
+    expect(headroomOf(staleGpt)).toBeNull()
+
+    // Live 0.180 recovery: weekly in primary, secondary null; never invent a 5h window.
+    gptResult = codexResult(true, { usedPercent: 0, windowDurationMins: 10080, resetsAt: resetSecs + 604800 }, null)
+    clock += 31_000
+    const recovered = (await rpc.getHub({ force: true })) as HubSnapshot
+    const weeklyOnly = recovered.subscriptions.find((s) => s.id === "gpt")!
+    expect(weeklyOnly.status).toBe("ok")
+    expect(weeklyOnly.stale).toBe(false)
+    expect(weeklyOnly.windows.map((w) => w.id)).toEqual(["weekly"])
+    expect(weeklyOnly.windows.some((w) => w.id === "5h")).toBe(false)
+    expect(headroomOf(weeklyOnly)).toBeNull()
   })
   test("legacy fixed-percentage warnings are off; ahead-of-pace notices dedup per session/provider/window/cycle", async () => {
     const simulated = await rpc.simulate({ usedPercent: 97 })

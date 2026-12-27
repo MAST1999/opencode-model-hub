@@ -26,7 +26,9 @@ const catalog: CatalogModel[] = [
   { id: "opencode-go/deepseek-v4.1-flash", providerID: "opencode-go", modelID: "deepseek-v4.1-flash", variants: ["low", "high", "max"] },
   { id: "opencode-go/deepseek-v4.1-flash-fast", providerID: "opencode-go", modelID: "deepseek-v4.1-flash-fast", variants: ["low", "high", "max"] },
   { id: "zai-coding-plan/glm-5.4", providerID: "zai-coding-plan", modelID: "glm-5.4", variants: ["low", "high", "max"] },
+  { id: "zai-coding-plan/glm-5.3-flash", providerID: "zai-coding-plan", modelID: "glm-5.3-flash", variants: ["low", "high", "max"] },
   { id: "openai/gpt-6.3-astra", providerID: "openai", modelID: "gpt-6.3-astra", variants: ["low", "medium", "high"] },
+  { id: "openai/gpt-6-sol", providerID: "openai", modelID: "gpt-6-sol", variants: ["none", "low", "medium", "high", "xhigh", "max"] },
 ]
 
 function window(overrides: Partial<UsageWindow> = {}): UsageWindow {
@@ -97,9 +99,10 @@ describe("routing config parsing and validation", () => {
     expect(parsedConfig).not.toHaveProperty("policy")
     expect(Object.keys(config.groups)).toEqual(["cheap-strong", "strong-thinking", "3d", "quality"])
     expect(config.groups["cheap-strong"]).toEqual([
+      "opencode-go/deepseek-v4.1-flash#low",
       "opencode-go/hy4-flash#high",
       "opencode-go/muse-ember-1.1#medium",
-      "opencode-go/deepseek-v4.1-flash#low",
+      "zai-coding-plan/glm-5.3-flash#low",
     ])
     expect(Object.keys(config.agents)).toEqual(["explore", "general", "review", "orchestrator"])
   })
@@ -221,7 +224,7 @@ describe("neutral advisory recommendations", () => {
 
   test("model_catalog group filter restricts models and relevant agents with full details", () => {
     const text = modelCatalogText(config, snapshot(20, 10, 10), catalog, NOW, { group: "cheap-strong" })
-    expect(text).toContain("3 matching of 10 configured")
+    expect(text).toContain("4 matching of 13 configured")
     expect(text).not.toContain("zai-coding-plan/glm-5.4#high:")
     expect(text).not.toContain("openai/gpt-6.3-astra#high:")
     expect(text).toContain("Group cheap-strong:")
@@ -232,6 +235,49 @@ describe("neutral advisory recommendations", () => {
     expect(text).toContain("weaknesses")
     expect(text).toContain("effort medium")
     expect(text).toContain("notes ")
+  })
+})
+
+describe("cheap implementation, strong review and coordinator orchestrator", () => {
+  test("implementation ranks capable cheap models first, explains cost fit and exposes exhausted cheap ZAI", () => {
+    const hub = snapshot(100, 10, 10)
+    const impl = recommend({ agent: "general", capability: "implementation" }, config, hub, catalog, NOW)
+    expect(impl.ordered[0].model).toBe("opencode-go/deepseek-v4.1-flash#low")
+    expect(impl.ordered[0].reason).toContain("lower-cost model fits implementation/delegation")
+    expect(impl.ordered.slice(0, 3).every((item) => item.cost === "cheap")).toBe(true)
+    const zaiCheap = impl.discouraged.find((item) => item.model === "zai-coding-plan/glm-5.3-flash#low")
+    expect(zaiCheap?.reason).toContain("fully exhausted")
+    // Explicit premium override is still honored by recommendations.
+    const explicit = recommend({ agent: "general", capability: "implementation", model: "openai/gpt-6.3-astra#low" }, config, hub, catalog, NOW)
+    expect(explicit.ordered[0].model).toBe("openai/gpt-6.3-astra#low")
+  })
+
+  test("review reserves strong configured review models, including GPT Sol example and high effort for deep review", () => {
+    const hub = snapshot(100, 10, 10)
+    const review = recommend({ agent: "review" }, config, hub, catalog, NOW)
+    expect(review.ordered[0].model).toBe("openai/gpt-6-sol#medium")
+    expect(review.ordered[0].cost).toBe("premium")
+    const deep = recommend({ agent: "review", capability: "deep-review", complexity: "complex" }, config, hub, catalog, NOW)
+    expect(deep.ordered[0].model).toBe("openai/gpt-6-sol#high")
+    expect(deep.ordered[0].reason).toContain("effort high (fits)")
+  })
+
+  test("orchestrator defaults to a cheap capable coordinator and preserves explicit overrides", () => {
+    const hub = snapshot(100, 10, 10)
+    const orch = recommend({ agent: "orchestrator" }, config, hub, catalog, NOW)
+    expect(orch.ordered[0].model).toBe("opencode-go/deepseek-v4.1-flash#low")
+    expect(orch.ordered[0].reason).toContain("lower-cost model fits implementation/delegation")
+    expect(orch.ordered.slice(0, 3).every((item) => item.cost === "cheap")).toBe(true)
+    expect(recommendationText(orch)).not.toMatch(/ZAI primary|Go spare/)
+    const explicit = recommend({ agent: "orchestrator", model: "openai/gpt-6.3-astra#medium" }, config, hub, catalog, NOW)
+    expect(explicit.ordered[0].model).toBe("openai/gpt-6.3-astra#medium")
+  })
+
+  test("recommendation policy summary documents cheap implementation and strong review guidance", () => {
+    const result = recommend({ agent: "general", capability: "implementation" }, config, snapshot(100, 10, 10), catalog, NOW)
+    const summary = result.policySummary.join(" ")
+    expect(summary).toContain("Implementation and delegating-orchestrator tasks prefer capable lower-cost models")
+    expect(summary).toContain("strong/premium models stay reserved")
   })
 })
 

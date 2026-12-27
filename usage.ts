@@ -1,4 +1,5 @@
 import type { UsageSnapshot, UsageWindow } from "./rpc.js"
+import { DEFAULT_ZAI_PEAK_SCHEDULE, fixedOffsetPeakStatus, peakWindowLabel, type PeakSchedule, type PeakStatus as SchedulePeakStatus } from "./peak.js"
 
 /**
  * Pure helpers for the zai-usage plugin: parsing the (undocumented but
@@ -391,26 +392,18 @@ export function pendingReset(
 }
 
 /* ------------------------------------------------------------------ *
- * Peak hours — Z.AI defines them in Singapore Standard Time (UTC+8),
- * so they are computed with a fixed offset, independent of the system
- * timezone. Off-peak model usage is billed at half the credit rate.
+ * Z.AI peak window — current credits-based GLM Coding Plan (official
+ * docs: Mon–Fri 14:00–18:00 Asia/Singapore, off-peak 50% of standard
+ * credit rate). The per-model/per-plan schedules live in the Model Hub
+ * routing config (peak.ts); this is the legacy Z.AI widget's default.
  * ------------------------------------------------------------------ */
 
-const SGT_OFFSET_MS = 8 * 3_600_000
+export { DEFAULT_ZAI_PEAK_SCHEDULE }
+export type PeakStatus = SchedulePeakStatus
 
-export type PeakStatus = {
-  peak: boolean
-  /** Short display label with the billing multiplier. */
-  label: string
-}
-
-/** True during Mon–Fri 14:00–18:00 SGT (14:00 inclusive, 18:00 exclusive). */
-export function peakStatus(now: number = Date.now()): PeakStatus {
-  const beijing = new Date(now + SGT_OFFSET_MS)
-  const day = beijing.getUTCDay() // 0 = Sunday … 6 = Saturday
-  const hour = beijing.getUTCHours()
-  const peak = day >= 1 && day <= 5 && hour >= 14 && hour < 18
-  return { peak, label: peak ? "peak 1×" : "off-peak 0.5×" }
+/** Peak status for the legacy Z.AI widget: fixed-offset default schedule (GUI-safe, no Intl). */
+export function peakStatus(now: number = Date.now(), schedule: PeakSchedule = DEFAULT_ZAI_PEAK_SCHEDULE): PeakStatus {
+  return fixedOffsetPeakStatus(schedule, now)
 }
 
 /* ------------------------------------------------------------------ *
@@ -1301,12 +1294,16 @@ export function usageToolText(snapshot: UsageSnapshot, now: number = Date.now())
     const where = snapshot.source ? ` from ${snapshot.source}` : ""
     return `Z.AI usage unavailable${where}: ${snapshot.error ?? "unknown error"}. Try again later.`
   }
+  const status = peakStatus(now)
   const header = [
     `Z.AI Coding Plan${snapshot.level ? ` (${snapshot.level} plan)` : ""}`,
     `${formatAge(snapshot.fetchedAt, now)}${snapshot.stale ? " · stale (last good reading)" : ""}`,
-    peakStatus(now).label,
+    peakWindowLabel(status),
   ].join(" · ")
   const lines = [header]
+  if (status.scheduled && (status.peak || status.nearPeak)) {
+    lines.push(`${peakWindowLabel(status)} (default current credits-plan schedule; per-model/legacy overrides live in Model Hub): ${status.advice}`)
+  }
   if (snapshot.windows.length === 0) lines.push("No quota windows were reported.")
   for (const window of snapshot.windows) {
     const label = window.label || window.id

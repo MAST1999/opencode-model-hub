@@ -5,7 +5,8 @@ import type { UsageWindow } from "../../rpc.js"
 import { recommend, recommendationText, parseJSONC, validateRoutingConfig, type CatalogModel, type RoutingConfig } from "../../routing.js"
 import { readFileSync } from "node:fs"
 import { buildHubDetails, buildHubHeaderItem, buildHubPillView } from "../src/hubViews.js"
-import { hubHeaderText, hubPillText, unavailableLines } from "../../hubFormat.js"
+import { focusSummary, focusedPillText, hubCards, hubFocus, hubHeaderText, hubPillText, unavailableLines } from "../../hubFormat.js"
+import { readSubscriptionMapping, subscriptionsForModel } from "../../hubDisplay.js"
 
 const NOW = Date.UTC(2026, 11, 26, 12, 0, 0)
 const RESET_5H = NOW + 4 * 3_600_000
@@ -182,15 +183,16 @@ describe("rendered Desktop Model Hub structure (screenshot fixture)", () => {
 
     // Header compact and narrow fallback.
     const { ui: ui2, nodes: nodes2 } = stubUi()
-    const header = buildHubHeaderItem(ui2, hub, NOW, { key: "k", compact: true, open: () => {} }) as unknown as Captured
+    const header = buildHubHeaderItem(ui2, hub, NOW, { key: "k", compact: true, open: () => {}, model: { providerId: "zai-coding-plan", modelId: "glm-5.4" } }) as unknown as Captured
     const headerCircles = nodes2.filter((n) => n.kind === "progressCircle")
     expect(headerCircles.map((c) => c.props.size)).toEqual([28, 20])
     expect(nodes2.find((n) => n.props.key === "k")?.props.h).toBe(28)
+    expect(nodes2.find((n) => n.props.key === "k")?.props.label).toContain("Z.AI Coding Plan")
 
     const { ui: ui3, nodes: nodes3 } = stubUi()
     buildHubDetails(ui3, modelFor(hub), NOW, { at: undefined, narrow: true })
     expect(nodes3.some((n) => n.kind === "row" && n.props.justify === "center" && n.children.some((c) => c.props.key === "model-hub-zai"))).toBe(true)
-    expect(buildHubPillView(hub, NOW)?.label).toBe("Z.AI 7% · Go 11%")
+    expect(buildHubPillView(hub, NOW, { providerId: "zai-coding-plan", modelId: "glm-5.4" })?.label).toBe("Z.AI 7%")
   })
 
   test("no empty rings when a provider has no reading", () => {
@@ -331,9 +333,209 @@ describe("rendered lifecycle: loading, failure, stale, cooldown, narrow", () => 
     const comparison = nodes.find((n) => n.kind === "row" && n.props.justify === "center" && n.children.some((c) => c.props.key === "model-hub-zai"))
     expect(comparison).toBeDefined()
     expect(comparison?.children.some((c) => c.props.key === "model-hub-go")).toBe(true)
-    expect(buildHubPillView(hub, NOW)?.label).toBe("Z.AI 7% · Go 11%")
-    expect(buildHubPillView(null, NOW)?.label).toBe("Loading…")
+    const zaiModel = { providerId: "zai-coding-plan", modelId: "glm-5.4" }
+    const goModel = { providerId: "opencode-go", modelId: "deepseek-v4.1-flash" }
+    expect(buildHubPillView(hub, NOW, zaiModel)?.label).toBe("Z.AI 7%")
+    expect(buildHubPillView(hub, NOW, goModel)?.label).toBe("Go 11%")
+    // Unmapped/unknown model: neutral Model Hub pill, never another family's quota.
+    expect(buildHubPillView(hub, NOW)?.label).toBe("Model Hub")
+    expect(buildHubPillView(hub, NOW, { providerId: "acme", modelId: "m" })?.label).toBe("Model Hub")
+    expect(buildHubPillView(null, NOW)?.label).toBe("Model Hub")
     const empty = { ok: false, subscriptions: [], fetchedAt: 0 }
-    expect(buildHubPillView(empty, NOW)?.label).toBe("Quota unavailable")
+    expect(buildHubPillView(empty, NOW, zaiModel)?.label).toBe("Model Hub")
+  })
+})
+
+describe("model-following indicator, weekly-exhausted suppression and honest Codex", () => {
+  function subscription(id: string, name: string, windows: UsageWindow[], overrides: Record<string, unknown> = {}) {
+    return decorateSubscription(
+      { id, name, status: "ok", level: "", windows, fetchedAt: NOW, source: "x", stale: false, integration: "x", ...overrides } as any,
+      [],
+      NOW,
+    )
+  }
+
+  function exhaustedHub(): HubSnapshot {
+    return {
+      ok: true,
+      subscriptions: [
+        subscription("zai", "Z.AI Coding Plan", [
+          win({ usedPercent: 8, remainingPercent: 92 }),
+          win({ id: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetAt: RESET_WEEKLY }),
+        ]),
+        subscription("go", "OpenCode Go", [
+          win({ id: "rolling", label: "5h", usedPercent: 8, remainingPercent: 92 }),
+          win({ id: "weekly", label: "Weekly", usedPercent: 69, remainingPercent: 31, resetAt: RESET_WEEKLY }),
+          win({ id: "monthly", label: "Monthly", kind: "other", usedPercent: 5, remainingPercent: 95, resetAt: RESET_MONTHLY }),
+        ]),
+        subscription("gpt", "ChatGPT / Codex", [
+          win({ id: "weekly", label: "Weekly", usedPercent: 0, remainingPercent: 100, resetAt: RESET_WEEKLY }),
+        ]),
+      ],
+      fetchedAt: NOW,
+    }
+  }
+
+  test("provider + configured mapping follows the active model and never fills gaps from another family", () => {
+    expect(subscriptionsForModel({ providerId: "zai-coding-plan", modelId: "glm-5.4" })).toEqual(["zai"])
+    expect(subscriptionsForModel({ providerID: "opencode-go", modelID: "deepseek-v4.1-flash" })).toEqual(["go"])
+    expect(subscriptionsForModel({ providerId: "openai", modelId: "gpt-6.3-astra" })).toEqual(["gpt"])
+    expect(subscriptionsForModel({ providerId: "claude-agent", modelId: "opus" })).toEqual(["claude"])
+    expect(subscriptionsForModel({ providerId: "acme", modelId: "x" })).toEqual([])
+    expect(subscriptionsForModel({ providerId: "openrouter", modelId: "openai/gpt" })).toEqual([])
+    expect(subscriptionsForModel({ providerId: "Acme-Quota", modelId: "m" }, { providerIDs: ["acme-quota"] })).toEqual(["zai"])
+
+    const mapping = readSubscriptionMapping({
+      subscriptionMapping: {
+        providers: { "my-gateway": ["gpt"] },
+        models: { "opencode-go/special#high": ["zai"], "opencode-go/other": ["go"] },
+      },
+    })
+    expect(subscriptionsForModel({ providerId: "my-gateway", modelId: "x" }, { mapping })).toEqual(["gpt"])
+    expect(subscriptionsForModel({ providerId: "opencode-go", modelId: "special", variant: "high" }, { mapping })).toEqual(["zai"])
+    expect(subscriptionsForModel({ providerId: "opencode-go", modelId: "other" }, { mapping })).toEqual(["go"])
+    expect(subscriptionsForModel({ providerId: "zai-coding-plan", modelId: "glm" }, { mapping: { providers: { "zai-coding-plan": [] } } })).toEqual([])
+  })
+
+  test("hubFocus is neutral for unmapped, excluded, unavailable and unreadable models", () => {
+    const base = fixture()
+    const excluded = unavailableSubscription("claude", "Claude", "excluded by effective policy: not allowed", "OpenCode policy", 0)
+    const hub: HubSnapshot = { ...base, subscriptions: [...base.subscriptions, excluded] }
+    const zai = hubFocus(hub, NOW, { providerId: "zai-coding-plan", modelId: "glm-5.4" })
+    expect(zai.reason).toBe("focused")
+    expect(zai.card?.id).toBe("zai")
+    expect(zai.neutral).toBe(false)
+    const go = hubFocus(hub, NOW, { providerID: "opencode-go", modelID: "deepseek-v4.1-flash" })
+    expect(go.card?.id).toBe("go")
+    const gpt = hubFocus(hub, NOW, { providerId: "openai", modelId: "gpt-6.3-astra" })
+    expect(gpt).toMatchObject({ reason: "unavailable", card: null, neutral: true })
+    const claude = hubFocus(hub, NOW, { providerId: "claude-agent", modelId: "opus" })
+    expect(claude).toMatchObject({ reason: "excluded", card: null, neutral: true })
+    const unmapped = hubFocus(hub, NOW, { providerId: "acme", modelId: "x" })
+    expect(unmapped).toMatchObject({ reason: "unmapped", card: null, neutral: true })
+    const loading = hubFocus(null, NOW, { providerId: "zai-coding-plan", modelId: "glm-5.4" })
+    expect(loading).toMatchObject({ reason: "loading", card: null, neutral: true })
+    // Mapped model whose own subscription is unavailable is neutral even when another family is healthy.
+    const onlyGo = { ...base, subscriptions: [base.subscriptions[1]!, unavailableSubscription("zai", "Z.AI Coding Plan", "temporarily unavailable", "x", 0)] }
+    const zaiMissing = hubFocus(onlyGo, NOW, { providerId: "zai-coding-plan", modelId: "glm-5.4" })
+    expect(zaiMissing).toMatchObject({ reason: "unavailable", card: null, neutral: true })
+    // No cross-family fallback for a GPT model when only Z.AI and Go are readable.
+    const gptMissing = hubFocus(base, NOW, { providerId: "openai", modelId: "gpt-6.3-astra" })
+    expect(gptMissing.card).toBeNull()
+    expect(gptMissing.neutral).toBe(true)
+    const noReading = hubFocus(
+      { ok: true, subscriptions: [subscription("zai", "Z.AI Coding Plan", [win({ id: "mcp", label: "MCP", kind: "mcp", remainingPercent: 99 })])], fetchedAt: NOW },
+      NOW,
+      { providerId: "zai-coding-plan", modelId: "glm-5.4" },
+    )
+    expect(noReading).toMatchObject({ reason: "no-reading", card: null, neutral: true })
+  })
+
+  test("weekly exhausted hides 5h value and inner ring while retaining weekly status/reset detail", () => {
+    const hub = exhaustedHub()
+    const cards = hubCards(hub, NOW)
+    const zaiCard = cards.find((card) => card.id === "zai")!
+    expect(zaiCard.weeklyExhausted).toBe(true)
+    expect(zaiCard.shortSuppressed).toBe(true)
+    expect(zaiCard.shortVisible).toBe(false)
+    expect(zaiCard.shortHiddenReason).toBe("suppressed")
+    expect(zaiCard.weeklyPace).toBe("limited")
+    expect(zaiCard.weeklyCue).toBe("Limit")
+    expect(zaiCard.hover).toContain("limit reached")
+    expect(zaiCard.rings).toHaveLength(2) // outer weekly ring + pace, no inner ring
+    expect(zaiCard.rings).not.toContain("●")
+    expect(zaiCard.hover).toContain("Weekly 0% left")
+    expect(zaiCard.hover).toContain("5h hidden while weekly is exhausted")
+    expect(zaiCard.hover).not.toContain("92% left")
+    // Genuinely absent 5h remains unavailable, not suppressed.
+    const gptCard = cards.find((card) => card.id === "gpt")!
+    expect(gptCard.shortPresent).toBe(false)
+    expect(gptCard.shortSuppressed).toBe(false)
+    expect(gptCard.shortHiddenReason).toBe("unavailable")
+    expect(gptCard.weeklyRemaining).toBe(100)
+    // Only the exhausted card loses its inner ring; healthy Go keeps both; partial Codex keeps one.
+    const { ui, nodes } = stubUi()
+    buildHubDetails(ui, modelFor(hub), NOW, { at: undefined })
+    const zaiCol = nodes.find((n) => n.props.key === "model-hub-zai")!
+    const goCol = nodes.find((n) => n.props.key === "model-hub-go")!
+    const gptCol = nodes.find((n) => n.props.key === "model-hub-gpt")!
+    const circlesIn = (node: Captured) => {
+      const found: Captured[] = []
+      walk(node, (child) => { if (child.kind === "progressCircle") found.push(child) })
+      return found
+    }
+    expect(circlesIn(zaiCol)).toHaveLength(1)
+    expect(circlesIn(goCol)).toHaveLength(2)
+    expect(circlesIn(gptCol)).toHaveLength(1)
+    const zaiShortCell = zaiCol.children[3]!
+    expect(zaiShortCell.props.content).toBe("") // suppressed: blank, not a dash
+    expect(gptCol.children[3]!.props.content).toBe("—") // genuinely unavailable
+    expect(zaiCol.children[2]!.props.content).toContain("0%")
+
+    // Header follows Z.AI: one ring, Weekly 0% text, no 5h value; detail retains reset.
+    const { ui: helloUi, nodes: headerNodes } = stubUi()
+    const header = buildHubHeaderItem(helloUi, hub, NOW, {
+      key: "k", compact: false, open: () => {}, model: { providerId: "zai-coding-plan", modelId: "glm-5.4" },
+    }) as unknown as Captured
+    const headerCircles = headerNodes.filter((n) => n.kind === "progressCircle")
+    expect(headerCircles.map((c) => c.props.size)).toEqual([28])
+    expect(headerNodes.some((n) => n.props.content === "Weekly 0%")).toBe(true)
+    expect(JSON.stringify(header)).not.toContain("92%")
+    const headerButton = headerNodes.find((n) => n.props.key === "k")!
+    expect(headerButton.props.help).toContain("Weekly 0% left")
+    expect(headerButton.props.help).toContain("in 3d 20h")
+    expect(headerButton.props.help).toContain("5h hidden while weekly is exhausted")
+
+    // Compact headers and the focused pill show the same focus.
+    const { ui: compactUi, nodes: compactNodes } = stubUi()
+    buildHubHeaderItem(compactUi, hub, NOW, { key: "c", compact: true, open: () => {}, model: { providerId: "zai-coding-plan", modelId: "glm-5.4" } })
+    expect(compactNodes.filter((n) => n.kind === "progressCircle")).toHaveLength(1)
+    expect(compactNodes.some((n) => n.props.content === "Weekly 0%")).toBe(false)
+    expect(buildHubPillView(hub, NOW, { providerId: "zai-coding-plan", modelId: "glm-5.4" })?.label).toBe("Z.AI 0%")
+    expect(buildHubPillView(hub, NOW, { providerId: "opencode-go", modelId: "deepseek-v4.1-flash" })?.label).toBe("Go 31%")
+    expect(buildHubPillView(hub, NOW, { providerId: "openai", modelId: "gpt-6.3-astra" })?.label).toBe("GPT 100%")
+    // Neutral when the model is unmapped or the mapped subscription has no usable reading.
+    const neutral = buildHubPillView(hub, NOW, { providerId: "acme", modelId: "x" })
+    expect(neutral?.label).toBe("Model Hub")
+    expect(neutral?.label).not.toContain("Z.AI")
+    const { ui: neutralUi, nodes: neutralNodes } = stubUi()
+    buildHubHeaderItem(neutralUi, hub, NOW, { key: "n", compact: false, open: () => {}, model: { providerId: "acme", modelId: "x" } })
+    expect(neutralNodes.filter((n) => n.kind === "progressCircle")).toHaveLength(0)
+    expect(neutralNodes.some((n) => n.props.content === "Model Hub")).toBe(true)
+  })
+
+  test("weekly reset restores the 5h row/ring and healthy or partial Codex stays honest", () => {
+    const restored = subscription("zai", "Z.AI Coding Plan", [
+      win({ usedPercent: 8, remainingPercent: 92 }),
+      win({ id: "weekly", label: "Weekly", usedPercent: 0, remainingPercent: 100, resetAt: RESET_WEEKLY }),
+    ])
+    const [card] = hubCards({ ok: true, subscriptions: [restored], fetchedAt: NOW }, NOW)
+    expect(card.weeklyExhausted).toBe(false)
+    expect(card.shortVisible).toBe(true)
+    expect(card.rings).toHaveLength(3)
+    expect(focusSummary(card)).toBe("5h 92%")
+    expect(focusedPillText(card)).toBe("Z.AI 92%")
+
+    const fullGpt = subscription("gpt", "ChatGPT / Codex", [
+      win({ usedPercent: 9, remainingPercent: 91 }),
+      win({ id: "weekly", label: "Weekly", usedPercent: 29, remainingPercent: 71, resetAt: RESET_WEEKLY }),
+    ])
+    const [fullCard] = hubCards({ ok: true, subscriptions: [fullGpt], fetchedAt: NOW }, NOW)
+    expect(fullCard.partial).toBe(false)
+    expect(fullCard.shortVisible).toBe(true)
+    expect(fullCard.rings).toHaveLength(3)
+    expect(focusSummary(fullCard)).toBe("Weekly 71%")
+
+    const partialWeekly = subscription("gpt", "ChatGPT / Codex", [
+      win({ id: "weekly", label: "Weekly", usedPercent: 0, remainingPercent: 100, resetAt: RESET_WEEKLY }),
+    ])
+    const [partialCard] = hubCards({ ok: true, subscriptions: [partialWeekly], fetchedAt: NOW }, NOW)
+    expect(partialCard.partial).toBe(true)
+    expect(partialCard.weeklyPresent).toBe(true)
+    expect(partialCard.shortPresent).toBe(false)
+    expect(partialCard.shortHiddenReason).toBe("unavailable")
+    expect(partialCard.shortSuppressed).toBe(false)
+    expect(partialCard.rings).toHaveLength(3)
+    expect(partialCard.rings[1]).toBe("·")
   })
 })

@@ -153,6 +153,7 @@ export function check(directory = fileURLToPath(new URL("../", import.meta.url))
       ["Object.setPrototypeOf", "the app's JavaScript VM has no such function (it is what rolldown's output calls)"],
       ["Object.preventExtensions", "the app's JavaScript VM has no such function"],
       ["Intl.", "the app's JavaScript VM has no Intl"],
+      ["globalThis", "the app's JavaScript VM has no globalThis (use explicit bindings/parameters)"],
     ]) {
       if (code.includes(token)) fail.push(`gui/${entry} uses ${token}: ${why}`)
     }

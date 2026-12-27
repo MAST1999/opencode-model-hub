@@ -1,7 +1,8 @@
 import { Plugin } from "@opencode/plugin"
+import { stat } from "node:fs/promises"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { ZaiUsageRpc, type HubSnapshot, type SubscriptionSnapshot, type UsageSnapshot, type UsageWindow } from "./rpc.js"
 import { readGptQuota, type GptQuotaResult, type SpawnFn } from "./gpt.js"
@@ -33,14 +34,32 @@ import {
 } from "./hub.js"
 import {
   catalogFromModelList,
+  emptyRestrictions,
+  loadRoutingConfigForDirectory,
   modelCatalogText,
-  parseJSONC,
+  parseModelRef,
   recommend,
   recommendationText,
-  validateRoutingConfig,
+  routingConfigPaths,
+  subscriptionsOf,
   type CatalogModel,
+  type LoadedRouting,
   type RoutingConfig,
 } from "./routing.js"
+import type { PeakModelBinding } from "./peak.js"
+import { MAIN_GUIDANCE, HANDOFF_GUIDANCE, registerOrchestratorAgent } from "./orchestrator.js"
+import { checkDispatchGuard, modelRefString, resolveSubagentModel } from "./dispatchGuard.js"
+import { CLAUDE_USAGE_SOURCE, readClaudeUsageReading } from "./claude.js"
+import {
+  agentModelsFromApi,
+  buildOpenCodePolicy,
+  createEffectivePolicy,
+  documentsFromConfigEntries,
+  loadOpenCodePolicyFromFiles,
+  openCodeConfigCandidates,
+  type EffectivePolicy,
+  type OpenCodePolicy,
+} from "./policy.js"
 import {
   DEFAULT_PROVIDER_IDS,
   DEFAULT_WARN_THRESHOLDS,
@@ -115,6 +134,11 @@ type Options = {
   warnPeriodicMs: number
   hubMinIntervalMs: number
   routingConfigPath: string | undefined
+  /** Register the bundled portable orchestrator when no existing agent has that id. */
+  orchestratorAgent: boolean
+  mainGuidance: boolean
+  /** Block direct subagent calls whose resolved model is fresh limited/exhausted. */
+  dispatchGuard: boolean
   /** Injectable app-server spawner for tests; production uses the fixed local codex binary. */
   gptSpawn: SpawnFn | undefined
 }
@@ -189,6 +213,9 @@ function readOptions(raw: Record<string, unknown>): Options {
     warnPeriodicMs: positive(raw.warnPeriodicMs, 300_000),
     hubMinIntervalMs: positive(raw.hubMinIntervalMs, 60_000),
     routingConfigPath: asString(raw.routingConfigPath),
+    mainGuidance: raw.mainGuidance !== false,
+    orchestratorAgent: raw.orchestratorAgent !== false,
+    dispatchGuard: raw.dispatchGuard !== false,
     gptSpawn: typeof raw.gptSpawn === "function" ? (raw.gptSpawn as SpawnFn) : undefined,
   }
 }
@@ -216,6 +243,28 @@ export default Plugin.define({
   async setup(ctx) {
     const options = readOptions(ctx.options as Record<string, unknown>)
     const log = (message: string) => console.error(`[zai-usage] ${message}`)
+
+    // Register the bundled portable orchestrator only when no existing agent
+    // (file or config, global or project) already defines that ID.
+    let agentRegistration: { dispose: () => Promise<void> } | undefined
+    let dispatchGuardRegistration: { dispose: () => Promise<void> } | undefined
+    if (ctx.agent?.transform) {
+      agentRegistration = await ctx.agent.transform((editor) =>
+        registerOrchestratorAgent(editor, { enabled: options.orchestratorAgent }),
+      )
+    }
+
+    // Add request context, never replace an agent's system prompt or permissions.
+    const guidance = options.orchestratorAgent ? MAIN_GUIDANCE + "\n" + HANDOFF_GUIDANCE : MAIN_GUIDANCE
+    const guidanceRegistration = options.mainGuidance && ctx.session.hook
+      ? await ctx.session.hook("context", async (request) => {
+          if (request.agent === "orchestrator" || request.system.some((part) => part.text === guidance)) return
+          const session = await ctx.session.get({ sessionID: request.sessionID }).catch(() => undefined)
+          if (session?.id === request.sessionID && !session.parentID) {
+            request.system.push({ type: "text", text: guidance })
+          }
+        })
+      : undefined
 
     /* ---------------- key + url resolution ------------------------------ */
 
@@ -427,8 +476,22 @@ export default Plugin.define({
       }
     }
 
-    async function getUsage(force: boolean): Promise<UsageSnapshot> {
+    async function getUsage(
+      force: boolean,
+      skipPolicyGate: boolean = false,
+      directory: string = ctx.location.directory,
+    ): Promise<UsageSnapshot> {
       const now = Date.now()
+      if (!skipPolicyGate) {
+        const bundle = await loadPolicyForDirectory(directory)
+        const decision = bundle.policy.subscription("zai")
+        if (!decision.allowed) {
+          return {
+            ...errorSnapshot(`Z.AI quota not queried for this folder: ${decision.reason ?? "excluded by effective policy"}`, 0, resolvedQuotaURL ?? DEFAULT_QUOTA_URL),
+            fetchedAt: 0,
+          }
+        }
+      }
       // One in-flight read and one retry state for legacy, hub, UI, tools,
       // post-turn and reset triggers.
       if (inFlight) return inFlight
@@ -518,11 +581,11 @@ export default Plugin.define({
      * An unauthorized or missing workspace returns an explicit unavailability,
      * never a guessed quota and never a direct call to a provider credential.
      */
-    async function fetchSupportedLimits(): Promise<LimitsAnswer> {
+    async function fetchSupportedLimits(directory: string = ctx.location.directory): Promise<LimitsAnswer> {
       const source = "OpenCode supported /api/experimental/usage/limits"
       const auth = await localServiceAuth()
       if (!auth) return { ok: false, error: "local OpenCode service connection temporarily unavailable", source }
-      const path = `/api/experimental/usage/limits?${new URLSearchParams({ "location[directory]": ctx.location.directory }).toString()}`
+      const path = `/api/experimental/usage/limits?${new URLSearchParams({ "location[directory]": directory }).toString()}`
       try {
         const response = await fetch(`${auth.url}${path}`, {
           method: "GET",
@@ -662,7 +725,7 @@ export default Plugin.define({
     }
 
     async function zaiSubscription(force: boolean, now: number): Promise<RawSubscription> {
-      const current = await getUsage(force)
+      const current = await getUsage(force, true)
       if (!current.ok) {
         return unavailableSubscription("zai", "Z.AI Coding Plan", "Z.AI quota unavailable", "Z.AI monitor quota API", 0, "error")
       }
@@ -684,6 +747,8 @@ export default Plugin.define({
       if (!previous) return fresh
       return fresh.map((sub) => {
         if (sub.status === "ok") return sub
+        // Never keep a reading from before a path excluded this subscription.
+        if ((sub.error ?? "").startsWith("excluded by effective policy:")) return sub
         const last = previous.find((candidate) => candidate.id === sub.id)
         if (!last || last.status !== "ok") return sub
         return { ...last, stale: true, error: sub.error ?? `${sub.status}: last good reading kept`, fetchedAt: last.fetchedAt }
@@ -714,8 +779,10 @@ export default Plugin.define({
       history: HistoryPoint[]
       backoff: Partial<Record<string, BackoffState>>
     }
-    let hubCache: HubCache | undefined
-    let hubInFlight: Promise<HubSnapshot> | undefined
+    type HubLocation = { cache?: HubCache; inFlight?: Promise<HubSnapshot> }
+    // Per-directory caches and in-flight reads: a restricted path never reuses
+    // another path's snapshot and never queries an excluded subscription.
+    const hubLocations = new Map<string, HubLocation>()
     let emitHubUpdated: (next: HubSnapshot) => Promise<void> = async () => {}
 
     /** A provider in backoff keeps its last good reading only as stale, never fresh. */
@@ -734,28 +801,69 @@ export default Plugin.define({
       return unavailableSubscription(id, name, reason, integration, 0)
     }
 
-    async function fetchHubOnce(force: boolean): Promise<{ snapshot: HubSnapshot; history: HistoryPoint[]; backoff: Partial<Record<string, BackoffState>> }> {
+    function excludedSubscription(id: string, name: string, reason: string | undefined): RawSubscription {
+      return unavailableSubscription(
+        id,
+        name,
+        `excluded by effective policy: ${reason ?? "not allowed"}`,
+        "OpenCode policy",
+        0,
+      )
+    }
+
+    function peakBindingsForSubscription(config: RoutingConfig | null, subscriptionID: string, policy: EffectivePolicy): PeakModelBinding[] {
+      if (!config) return []
+      const out: PeakModelBinding[] = []
+      for (const [ref, model] of Object.entries(config.models)) {
+        if (!subscriptionsOf(model).includes(subscriptionID)) continue
+        if (!policy.model(ref).allowed) continue
+        out.push({ model: ref, schedule: model.peak })
+      }
+      return out
+    }
+
+    async function fetchHubOnce(
+      force: boolean,
+      directory: string,
+      previous: HubCache | undefined,
+      policy: EffectivePolicy,
+      config: RoutingConfig | null,
+    ): Promise<{ snapshot: HubSnapshot; history: HistoryPoint[]; backoff: Partial<Record<string, BackoffState>> }> {
       const now = Date.now()
-      const previous = hubCache
       const backoff: Partial<Record<string, BackoffState>> = { ...(previous?.backoff ?? {}) }
       const limitsSource = "OpenCode supported /api/experimental/usage/limits"
+      const allowZai = policy.subscription("zai")
+      const allowGo = policy.subscription("go")
+      const allowGpt = policy.subscription("gpt")
+      const allowGemini = policy.subscription("gemini")
+      const allowClaude = policy.subscription("claude")
 
       // getUsage owns the single ZAI retry state; GPT has its own independent
       // app-server reader; Go/Gemini share the supported limits API answer.
-      const limitsDue = canAttempt(backoff.go, now) || canAttempt(backoff.gemini, now)
-      const gptDue = canAttempt(backoff.gpt, now)
+      const limitsDue = (allowGo.allowed || allowGemini.allowed) && (canAttempt(backoff.go, now) || canAttempt(backoff.gemini, now))
+      const gptDue = allowGpt.allowed && canAttempt(backoff.gpt, now)
       const [limits, zai, gptResult] = await Promise.all([
-        limitsDue ? fetchSupportedLimits() : Promise.resolve(undefined),
-        zaiSubscription(force, now),
-        gptDue ? readGptQuota({ spawn: options.gptSpawn, timeoutMs: options.timeoutMs }) : Promise.resolve(undefined),
+        limitsDue ? fetchSupportedLimits(directory) : Promise.resolve(undefined),
+        allowZai.allowed
+          ? zaiSubscription(force, now)
+          : Promise.resolve(excludedSubscription("zai", "Z.AI Coding Plan", allowZai.reason)),
+        allowGpt.allowed
+          ? gptDue
+            ? readGptQuota({ spawn: options.gptSpawn, timeoutMs: options.timeoutMs })
+            : Promise.resolve(undefined)
+          : Promise.resolve(undefined),
       ])
 
-      const goSpecs: ReadonlyArray<readonly [string, string]> = [
-        ["go", "OpenCode Go"],
-        ["gemini", "Gemini"],
+      const goSpecs: ReadonlyArray<readonly [string, string, ReturnType<EffectivePolicy["subscription"]>]> = [
+        ["go", "OpenCode Go", allowGo],
+        ["gemini", "Gemini", allowGemini],
       ]
       const derived: RawSubscription[] = []
-      for (const [id, name] of goSpecs) {
+      for (const [id, name, allowed] of goSpecs) {
+        if (!allowed.allowed) {
+          derived.push(excludedSubscription(id, name, allowed.reason))
+          continue
+        }
         if (!limits || !canAttempt(backoff[id], now)) {
           derived.push(staleOrUnavailable(previous, id, backoff[id], now, name, limits?.source ?? limitsSource))
           continue
@@ -775,7 +883,9 @@ export default Plugin.define({
       }
 
       let gptRaw: RawSubscription
-      if (!gptResult || !canAttempt(backoff.gpt, now)) {
+      if (!allowGpt.allowed) {
+        gptRaw = excludedSubscription("gpt", "ChatGPT / Codex", allowGpt.reason)
+      } else if (!gptResult || !canAttempt(backoff.gpt, now)) {
         gptRaw = staleOrUnavailable(previous, "gpt", backoff.gpt, now, "ChatGPT / Codex", "Official local codex app-server")
       } else if (gptResult.ok) {
         backoff.gpt = recordSuccess()
@@ -786,97 +896,210 @@ export default Plugin.define({
         gptRaw = staleOrUnavailable(previous, "gpt", backoff.gpt, now, "ChatGPT / Codex", gptResult.source)
       }
 
-      // Stable order: Z.AI, Go, GPT, Gemini (Gemini hidden in the GUI).
+      // Independent Claude statusLine reading: only read when the folder
+      // explicitly enables claudeUsage and effective policy allows claude-agent.
+      let claudeRaw: RawSubscription
+      if (!allowClaude.allowed) {
+        claudeRaw = excludedSubscription("claude", "Claude", allowClaude.reason)
+      } else if (!canAttempt(backoff.claude, now)) {
+        claudeRaw = staleOrUnavailable(previous, "claude", backoff.claude, now, "Claude", CLAUDE_USAGE_SOURCE)
+      } else {
+        const reading = await readClaudeUsageReading(undefined, now)
+        if (reading.ok) {
+          backoff.claude = recordSuccess()
+          claudeRaw = {
+            id: "claude",
+            name: "Claude",
+            status: "ok",
+            level: "",
+            windows: reading.windows,
+            fetchedAt: reading.capturedAt,
+            source: CLAUDE_USAGE_SOURCE,
+            stale: false,
+            integration: CLAUDE_USAGE_SOURCE,
+          }
+        } else {
+          backoff.claude = recordFailure(backoff.claude, now, reading.error)
+          claudeRaw = staleOrUnavailable(previous, "claude", backoff.claude, now, "Claude", CLAUDE_USAGE_SOURCE)
+        }
+      }
+
+      // Stable order: Z.AI, Go, GPT, Gemini (Gemini hidden in the GUI), Claude.
       const raw = mergeStale(
-        [zai, ...derived.filter((sub) => sub.id === "go"), gptRaw, ...derived.filter((sub) => sub.id !== "go")],
+        [zai, ...derived.filter((sub) => sub.id === "go"), gptRaw, ...derived.filter((sub) => sub.id !== "go"), claudeRaw],
         previous?.snapshot.subscriptions,
       )
       const history = appendHistory(previous?.history ?? [], pointsFrom(raw, now), now)
-      const subscriptions = raw.map((sub) => decorateSubscription(sub, history, now))
+      const subscriptions = raw.map((sub) =>
+        decorateSubscription({ ...sub, peakModels: peakBindingsForSubscription(config, sub.id, policy) }, history, now),
+      )
       return { snapshot: { ok: subscriptions.some((sub) => sub.status === "ok"), subscriptions, fetchedAt: now }, history, backoff }
     }
 
-    async function getHub(force: boolean): Promise<HubSnapshot> {
+    async function getHub(force: boolean, directory: string = ctx.location.directory): Promise<HubSnapshot> {
+      const target = resolve(directory)
+      const existing = hubLocations.get(target)
+      const slot: HubLocation = existing ?? {}
+      if (!existing) hubLocations.set(target, slot)
       // One in-flight read for every trigger (auto, forced, post-turn, reset, RPC, UI).
-      if (hubInFlight) return hubInFlight
-      if (!force && hubCache && Date.now() - hubCache.snapshot.fetchedAt < options.hubMinIntervalMs) return hubCache.snapshot
+      if (slot.inFlight) return slot.inFlight
+      if (!force && slot.cache && Date.now() - slot.cache.snapshot.fetchedAt < options.hubMinIntervalMs) return slot.cache.snapshot
       const run = (async () => {
-        const { snapshot, history, backoff } = await fetchHubOnce(force)
-        hubCache = { snapshot, history, backoff }
+        const bundle = await loadPolicyForDirectory(target)
+        const { snapshot, history, backoff } = await fetchHubOnce(force, target, slot.cache, bundle.policy, bundle.routing.config)
+        slot.cache = { snapshot, history, backoff }
         void emitHubUpdated(snapshot).catch(() => {})
         void enqueueStateTask(() => evaluatePaceAlerts(snapshot)).catch((error: unknown) =>
           log(`pace warning evaluation failed: ${error instanceof Error ? error.message : String(error)}`),
         )
         return snapshot
       })()
-      hubInFlight = run.then(
+      slot.inFlight = run.then(
         (value) => {
-          hubInFlight = undefined
+          slot.inFlight = undefined
           return value
         },
         (error: unknown) => {
-          hubInFlight = undefined
+          slot.inFlight = undefined
           throw error
         },
       )
       return run
     }
-    /* ---------------- Routing config ------------------------------------- */
+    /* ---------------- Routing config and effective policy ---------------- */
 
     const defaultRoutingPath = join(homedir(), ".config", "opencode", "model-routing.jsonc")
     const bundledExamplePath = fileURLToPath(new URL("./model-routing.example.jsonc", import.meta.url))
-    type RoutingState = {
-      config: RoutingConfig | null
-      errors: string[]
-      warnings: string[]
-      path: string
+
+    type PolicyBundle = {
+      directory: string
+      routing: LoadedRouting
+      native: OpenCodePolicy
+      policy: EffectivePolicy
       catalog: CatalogModel[] | undefined
+      fingerprint: string
       checkedAt: number
     }
-    let routingState: RoutingState | undefined
+    // Keyed by the session/request directory: rules and policy never bleed
+    // between sibling folders or concurrent sessions.
+    const policyBundles = new Map<string, PolicyBundle>()
 
-    async function liveCatalog(): Promise<CatalogModel[] | undefined> {
+    async function fetchLocalJson(path: string): Promise<unknown | undefined> {
+      const auth = await localServiceAuth()
+      if (!auth) return undefined
+      try {
+        const response = await fetch(`${auth.url}${path}`, {
+          method: "GET",
+          headers: { Authorization: auth.authorization, Accept: "application/json" },
+          signal: AbortSignal.timeout(options.timeoutMs),
+        })
+        if (!response.ok) return undefined
+        return await response.json().catch(() => undefined)
+      } catch {
+        return undefined
+      }
+    }
+
+    async function liveCatalogFor(directory: string): Promise<CatalogModel[] | undefined> {
+      if (resolve(ctx.location.directory) !== resolve(directory)) return undefined
       try {
         const result = (await ctx.model.list()) as { data?: unknown[] } | unknown[]
         const list = Array.isArray(result) ? result : (result?.data ?? [])
-        return catalogFromModelList(list)
+        const catalog = catalogFromModelList(list)
+        return catalog.length > 0 ? catalog : undefined
       } catch (error) {
         log(`live model catalog unavailable: ${error instanceof Error ? error.message : String(error)}`)
         return undefined
       }
     }
 
-    async function loadRoutingConfig(refresh: boolean = false): Promise<RoutingState> {
-      if (!refresh && routingState && Date.now() - routingState.checkedAt < 60_000) return routingState
-      const path = options.routingConfigPath ?? defaultRoutingPath
-      let text: string | undefined
-      let source = path
-      try {
-        text = await readFile(path, "utf8")
-      } catch {
+    /**
+     * Effective OpenCode policy for one directory. Prefers the live service
+     * (/api/config + /api/agent + /api/model) so Console/system/project merges
+     * are reflected; falls back to reading only policy fields from discovered
+     * config files when the service is unavailable. Never reads or logs
+     * credentials, prompts or unrelated config.
+     */
+    async function loadOpenCodeRuntime(directory: string): Promise<{
+      native: OpenCodePolicy
+      catalog: CatalogModel[] | undefined
+    }> {
+      const query = new URLSearchParams({ "location[directory]": directory }).toString()
+      const [configRaw, modelRaw, agentRaw] = await Promise.all([
+        fetchLocalJson(`/api/config?${query}`),
+        fetchLocalJson(`/api/model?${query}`),
+        fetchLocalJson(`/api/agent?${query}`),
+      ])
+      let native: OpenCodePolicy
+      const liveAgents = agentRaw !== undefined ? agentModelsFromApi(agentRaw) : undefined
+      if (Array.isArray(configRaw)) {
+        const docs = documentsFromConfigEntries(configRaw)
+        native = buildOpenCodePolicy(docs, liveAgents ? { agentModels: liveAgents } : {})
+      } else {
+        const loaded = await loadOpenCodePolicyFromFiles(directory)
+        native = liveAgents
+          ? { ...loaded.policy, agentModels: { ...loaded.policy.agentModels, ...liveAgents } }
+          : loaded.policy
+        if (loaded.errors.length > 0) native = { ...native, warnings: [...native.warnings, ...loaded.errors] }
+      }
+      let catalog: CatalogModel[] | undefined
+      if (modelRaw !== undefined) {
+        const data = isRecord(modelRaw) && Array.isArray(modelRaw.data) ? modelRaw.data : Array.isArray(modelRaw) ? modelRaw : []
+        const live = catalogFromModelList(data)
+        if (live.length > 0) catalog = live
+      }
+      catalog ??= await liveCatalogFor(directory)
+      return { native, catalog }
+    }
+
+    async function policyFingerprint(directory: string): Promise<string> {
+      const files = [
+        ...routingConfigPaths(directory, { globalPath: options.routingConfigPath ?? defaultRoutingPath }),
+        bundledExamplePath,
+        ...openCodeConfigCandidates(directory),
+      ]
+      const parts: string[] = []
+      for (const file of Array.from(new Set(files))) {
         try {
-          text = await readFile(bundledExamplePath, "utf8")
-          source = bundledExamplePath
+          const info = await stat(file)
+          parts.push(`${file}:${info.mtimeMs}:${info.size}`)
         } catch {
-          // No example file shipped; validation will report the missing config.
+          parts.push(`${file}:-`)
         }
       }
-      const catalog = await liveCatalog()
-      if (text === undefined) {
-        routingState = { config: null, errors: [`routing config missing at ${path}`], warnings: [], path: source, catalog, checkedAt: Date.now() }
-        return routingState
+      return parts.join("|")
+    }
+
+    async function loadPolicyForDirectory(directory: string, refresh: boolean = false): Promise<PolicyBundle> {
+      const target = resolve(directory)
+      const fingerprint = await policyFingerprint(target)
+      const cached = policyBundles.get(target)
+      if (!refresh && cached && cached.fingerprint === fingerprint && Date.now() - cached.checkedAt < 10_000) {
+        return cached
       }
-      try {
-        const parsed = parseJSONC(text)
-        const { valid, errors, warnings, config } = validateRoutingConfig(parsed, catalog)
-        if (!valid) log(`routing config invalid (${source}): ${errors.join("; ")}`)
-        routingState = { config: valid ? config : null, errors, warnings, path: source, catalog, checkedAt: Date.now() }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        log(`routing config parse failed (${source}): ${message}`)
-        routingState = { config: null, errors: [`parse error in ${source}: ${message}`], warnings: [], path: source, catalog, checkedAt: Date.now() }
+      const runtime = await loadOpenCodeRuntime(target)
+      const routing = await loadRoutingConfigForDirectory(target, {
+        globalPath: options.routingConfigPath ?? defaultRoutingPath,
+        examplePath: bundledExamplePath,
+        catalog: runtime.catalog,
+      })
+      const baseRestrictions = routing.config?.restrictions ?? emptyRestrictions()
+      const restrictions = routing.failClosed && !baseRestrictions.failClosed ? { ...baseRestrictions, failClosed: true } : baseRestrictions
+      const policy = createEffectivePolicy(runtime.native, restrictions, {
+        claudeUsage: routing.config?.claudeUsage === true,
+      })
+      const bundle: PolicyBundle = {
+        directory: target,
+        routing,
+        native: runtime.native,
+        policy,
+        catalog: runtime.catalog,
+        fingerprint,
+        checkedAt: Date.now(),
       }
-      return routingState
+      policyBundles.set(target, bundle)
+      if (routing.errors.length > 0) log(`routing rules for ${target}: ${routing.errors.join("; ")}`)
+      return bundle
     }
     /* ---------------- quota warnings ------------------------------------- */
 
@@ -1612,6 +1835,21 @@ export default Plugin.define({
 
     /* ---------------- agent tools ---------------------------------------- */
 
+    /** Actual request/session working directory, never a single global cache. */
+    async function resolveRequestDirectory(context?: { sessionID?: string }): Promise<string> {
+      const sessionID = typeof context?.sessionID === "string" && context.sessionID ? context.sessionID : undefined
+      if (sessionID) {
+        try {
+          const session = (await ctx.session.get({ sessionID })) as SessionLike | undefined
+          const directory = asString(session?.location?.directory)
+          if (directory) return directory
+        } catch {
+          // Fall back to the plugin location.
+        }
+      }
+      return ctx.location.directory
+    }
+
     await ctx.tool.transform((tool) => {
       tool.add({
         name: "zai_usage",
@@ -1624,9 +1862,10 @@ export default Plugin.define({
           },
           additionalProperties: false,
         },
-        execute: async (input: unknown) => {
+        execute: async (input: unknown, context?: { sessionID?: string }) => {
           const force = (input as { force?: boolean } | undefined)?.force === true
-          const current = await getUsage(force)
+          const directory = await resolveRequestDirectory(context)
+          const current = await getUsage(force, false, directory)
           return {
             content: usageToolText(current),
             metadata: { ok: current.ok, fetchedAt: current.fetchedAt, source: current.source ?? "", stale: current.stale === true },
@@ -1637,7 +1876,7 @@ export default Plugin.define({
       tool.add({
         name: "usage_snapshot",
         description:
-          "Read a fresh Model Hub quota snapshot across all connected subscriptions (Z.AI Coding Plan, OpenCode Go, ChatGPT/Codex, Gemini): remaining 5h/rolling, weekly and monthly windows with ISO reset times, limited flags, pace, recent and sustainable burn rates, projected exhaustion and explicit unavailability. Unavailable or unmapped subscriptions are never assumed healthy. Use format: 'json' for the full machine-readable snapshot. force defaults to true so agents act on a fresh reading.",
+          "Primary usage check before EVERY delegation or worker launch (including small/single tasks, parallel batches, retries, follow-ups, continuations, and inherited/default selections): take a fresh reading here (or /model-hub in the UI), then call model_recommendations to choose eligible models. Read a fresh Model Hub quota snapshot across all connected subscriptions (Z.AI Coding Plan, OpenCode Go, ChatGPT/Codex, Gemini, Claude): remaining 5h/rolling, weekly and monthly windows with ISO reset times, limited flags, pace, recent and sustainable burn rates, baseline/peak-adjusted projections, effective remaining capacity, peak/soon status with time to change, multiplier and advice from configured per-model schedules (no confirmed schedule is unknown, not off-peak), and explicit unavailability. Never assign exhausted/limited or unknown/stale/incomplete/unavailable quotas; an agent default or inherited model must not bypass this check. Effective OpenCode policy and folder .opencode/model-routing.jsonc restrictions are applied for the session working directory: excluded subscriptions are not queried and report explicit exclusion. Unavailable or unmapped subscriptions are never assumed healthy. Use format: 'json' for the full machine-readable snapshot. force defaults to true so agents act on a fresh reading.",
         input: {
           type: "object",
           properties: {
@@ -1646,10 +1885,11 @@ export default Plugin.define({
           },
           additionalProperties: false,
         },
-        execute: async (input: unknown) => {
+        execute: async (input: unknown, context?: { sessionID?: string }) => {
           const request = (input ?? {}) as { force?: boolean; format?: string }
           const force = request.force !== false
-          const current = await getHub(force)
+          const directory = await resolveRequestDirectory(context)
+          const current = await getHub(force, directory)
           return {
             content: request.format === "json" ? JSON.stringify(current) : hubToolText(current),
             metadata: {
@@ -1663,9 +1903,53 @@ export default Plugin.define({
       })
 
       tool.add({
+        name: "model_routing_setup",
+        description: "Read-only setup guide for model-routing.jsonc. Discovers enabled, policy-allowed live models and proposes a starter; never writes files. Always show the diff and obtain explicit approval before writing, merge only missing entries, and preserve existing configs/comments/restrictions. Required usage-first workflow: fresh usage_snapshot then model_recommendations before every delegation.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        execute: async (_input: unknown, context?: { sessionID?: string }) => {
+          const directory = await resolveRequestDirectory(context)
+          const { catalog, routing, policy } = await loadPolicyForDirectory(directory, true)
+          const target = options.routingConfigPath ?? defaultRoutingPath
+          const existingTarget = routing.sources.includes(resolve(target))
+          const refs = routing.errors.length || policy.native.warnings.length ? [] : (catalog ?? [])
+            .filter((model) => model.enabled === true && model.status !== "deprecated" &&
+              parseModelRef(model.id)?.variant === null && policy.model(model.id).allowed)
+            .map((model) => model.id)
+          const starter = refs.length ? {
+            version: 1,
+            models: Object.fromEntries(refs.map((ref) => {
+              const known = routing.config?.models[ref]
+              const subscriptions = known ? subscriptionsOf(known) : []
+              return [ref, subscriptions.length ? { modelSubscriptions: subscriptions } : { quota: "unknown" }]
+            })),
+            groups: { "cheap-strong": refs },
+            agents: {
+              general: { models: refs, groups: [] },
+              review: { models: refs, groups: [] },
+              orchestrator: { models: refs, groups: ["cheap-strong"] },
+            },
+          } : null
+          return {
+            content: [
+              `Read-only proposal for ${directory}. Global target: ${target}. Folder overrides: ${join(directory, ".opencode", "model-routing.jsonc")}.`,
+              `Loaded sources: ${routing.sources.join(", ")}`,
+              existingTarget
+                ? `Existing routing config found at ${target}: preserve all existing entries, comments, restrictions and preferences; propose only the missing entries as a minimal diff. Do not overwrite the file.`
+                : "No existing global routing config at the target yet: propose a starter only, and write it only after explicit approval.",
+              "Review the target and existing layers first. Show a minimal diff and obtain explicit approval before writing. Merge only missing entries; preserve comments, mappings, restrictions and preferences. Never overwrite files.",
+              "Choose and order suitable models with the user; configure general/implement cheap-first and review strong, with the orchestrator as a cheap capable coordinator. Unknown quota is not verified availability; verify suggested subscription mappings with the user. Never include credentials.",
+              starter ? JSON.stringify(starter, null, 2) : "No proposal: check provider connections, live catalog and policy/config errors; retry in the intended workspace.",
+              "Validate with model_catalog (check sources, warnings and errors), then fresh usage_snapshot and model_recommendations for orchestrator.",
+            ].join("\n"),
+            metadata: { ok: !!starter, target, directory, existing: existingTarget, starter },
+          }
+        },
+      })
+
+      tool.add({
         name: "model_catalog",
         description:
-          "List the configured Model Hub models, their strengths, costs, variants and funding subscriptions, plus groups (cheap-strong, strong-thinking, 3d, quality) and per-agent ordered model/group preferences. Validated against the live OpenCode model catalog when available; never assumes an unmapped or unavailable subscription is healthy.",
+          "List the configured Model Hub models, their strengths, costs, variants, quota status and funding subscriptions, plus groups (cheap-strong, strong-thinking, 3d, quality) and per-agent ordered model/group preferences, after folder .opencode/model-routing.jsonc layers and effective OpenCode provider/model policy for the session working directory. Use with a fresh usage_snapshot before every delegation to pick eligible models: implementation prefers capable cheaper models first then stronger review; review/precision reserves strongest models; the orchestrator prefers a cheap capable coordinator. Models with quota:'unknown' (no usage adapter) are usable when allowed but never assumed healthy; blocked models are excluded. Validated against the live OpenCode model catalog when available.",
         input: {
           type: "object",
           properties: {
@@ -1674,26 +1958,37 @@ export default Plugin.define({
           },
           additionalProperties: false,
         },
-        execute: async (input: unknown) => {
+        execute: async (input: unknown, context?: { sessionID?: string }) => {
           const request = (input ?? {}) as { provider?: string; group?: string }
-          const state = await loadRoutingConfig()
+          const directory = await resolveRequestDirectory(context)
+          const bundle = await loadPolicyForDirectory(directory)
+          const state = bundle.routing
           if (!state.config) {
             return {
               content: `Model routing config unavailable: ${state.errors.join("; ") || "unknown error"}. Advisory routing disabled; use explicit model overrides.`,
-              metadata: { ok: false, path: state.path, errors: state.errors },
+              metadata: { ok: false, path: state.path, errors: state.errors, directory },
             }
           }
-          const hub = await getHub(false)
+          const hub = await getHub(false, directory)
           const filterWarnings: string[] = []
           if (request.group && !(request.group in state.config.groups)) filterWarnings.push(`group "${request.group}" is not in the routing config`)
           if (request.provider && !Object.keys(state.config.models).some((ref) => ref.startsWith(`${request.provider}/`))) {
             filterWarnings.push(`provider "${request.provider}" has no configured models`)
           }
-          const text = modelCatalogText(state.config, hub, state.catalog, Date.now(), request)
+          const text = modelCatalogText(state.config, hub, bundle.catalog, Date.now(), request, bundle.policy)
           const validation = [...state.errors, ...state.warnings, ...filterWarnings]
           return {
             content: validation.length > 0 ? `${text}\nValidation: ${validation.join("; ")}` : text,
-            metadata: { ok: true, path: state.path, warnings: state.warnings, errors: state.errors, filterWarnings },
+            metadata: {
+              ok: true,
+              path: state.path,
+              sources: state.sources,
+              directory,
+              warnings: state.warnings,
+              errors: state.errors,
+              filterWarnings,
+              policy: bundle.policy.summary,
+            },
           }
         },
       })
@@ -1701,7 +1996,7 @@ export default Plugin.define({
       tool.add({
         name: "model_recommendations",
         description:
-          "Get advisory ordered model recommendations for an agent and task from the Model Hub routing config and fresh quota snapshot. Inputs: agent (explore/general/review/orchestrator), capability, complexity (simple/moderate/complex/quality), priority (cheap/balanced/quality), group, model. Returns reasons, alternatives, discouraged models with reasons and the ranking guidance. Advisory only — manual model overrides always win, and no unmapped or failed subscription is assumed healthy.",
+          "Use after checking current usage with /model-hub or a fresh usage_snapshot, before EVERY delegation or worker launch (including small/parallel/retry/continuation/inherited/default selections): get advisory ordered model recommendations for an agent and task from the Model Hub routing config (global plus ancestor .opencode/model-routing.jsonc layers for the session working directory), fresh quota snapshot and effective OpenCode provider/model policy. Inputs: agent (explore/general/review/orchestrator), capability, complexity (simple/moderate/complex/quality), priority (cheap/balanced/quality), group, model. Returns reasons, allowed-only alternatives, discouraged/blocked models with reasons, peak/soon status with time to change/multiplier and effective capacity. Implementation and delegating-orchestrator tasks prefer capable lower-cost models by ordinary cost metadata (cheap-first, e.g. DeepSeek Flash/HY Flash or an eligible cheap Z.AI model when configured); review/precision stays strong-model oriented (e.g. GPT Sol when configured/available); the orchestrator defaults to a cheap capable coordinator that delegates, consulting a stronger eligible model only for genuinely complicated multi-step work. On a confirmed peak it prefers suitable eligible non-peak models, warns near-peak, preserves explicit overrides/workspace restrictions/limited quotas, treats unknown schedules as unknown (not off-peak), and never switches models automatically. Advisory only — manual model overrides always win; a requested blocked model returns no fallback outside allowed providers; no unmapped or failed subscription is assumed healthy.",
         input: {
           type: "object",
           properties: {
@@ -1715,7 +2010,7 @@ export default Plugin.define({
           },
           additionalProperties: false,
         },
-        execute: async (input: unknown) => {
+        execute: async (input: unknown, context?: { sessionID?: string }) => {
           const request = (input ?? {}) as {
             agent?: string
             capability?: string
@@ -1725,15 +2020,17 @@ export default Plugin.define({
             model?: string
             force?: boolean
           }
-          const state = await loadRoutingConfig()
+          const directory = await resolveRequestDirectory(context)
+          const bundle = await loadPolicyForDirectory(directory)
+          const state = bundle.routing
           if (!state.config) {
             return {
               content: `Model routing config unavailable: ${state.errors.join("; ") || "unknown error"}. Advisory routing disabled; use explicit model overrides.`,
-              metadata: { ok: false, path: state.path, errors: state.errors },
+              metadata: { ok: false, path: state.path, errors: state.errors, directory },
             }
           }
           const force = request.force !== false
-          const hub = await getHub(force)
+          const hub = await getHub(force, directory)
           const result = recommend(
             {
               agent: request.agent,
@@ -1745,7 +2042,9 @@ export default Plugin.define({
             },
             state.config,
             hub,
-            state.catalog,
+            bundle.catalog,
+            Date.now(),
+            bundle.policy,
           )
           return {
             content: recommendationText(result),
@@ -1753,19 +2052,102 @@ export default Plugin.define({
               ok: true,
               advisoryOnly: true,
               fetchedAt: result.fetchedAt,
+              directory,
+              sources: state.sources,
               ordered: result.ordered.map((item) => item.model),
               discouraged: result.discouraged.map((item) => item.model),
               warnings: result.warnings,
+              policy: bundle.policy.summary,
             },
           }
         },
       })
     })
 
-    return () => {
+    // Pre-dispatch guard: block only direct subagent calls whose resolved
+    // target model has a fresh, actual limited/fully-exhausted subscription
+    // window. Never blocks pace-only warnings, unknown/stale readings, or
+    // switches models; Code Mode agent() bypasses tool hooks and stays advisory.
+    if (options.dispatchGuard && ctx.tool?.hook) {
+      dispatchGuardRegistration = await ctx.tool.hook("execute.before", async (event) => {
+        if (event.tool !== "subagent") return
+        try {
+          const input = isRecord(event.input) ? event.input : {}
+          if (input.model !== undefined && typeof input.model !== "string") return
+          if (input.sessionID !== undefined && typeof input.sessionID !== "string") return
+          if (input.agent !== undefined && typeof input.agent !== "string") return
+          const targetAgentID = typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : undefined
+          const explicit = typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined
+          const continuationID = typeof input.sessionID === "string" && input.sessionID.trim() ? input.sessionID.trim() : undefined
+
+          let agentModel: unknown
+          try {
+            const listed = (await (ctx.agent as { list?: () => Promise<unknown> } | undefined)?.list?.()) as
+              | { data?: unknown }
+              | unknown[]
+              | undefined
+            const agents = Array.isArray(listed)
+              ? listed
+              : Array.isArray((listed as { data?: unknown } | undefined)?.data)
+                ? ((listed as { data: unknown[] }).data)
+                : []
+            const target = targetAgentID
+              ? agents.find((agent) => isRecord(agent) && agent.id === targetAgentID)
+              : undefined
+            agentModel = isRecord(target) ? target.model : undefined
+          } catch {
+            // Agent catalog unavailable: resolution below falls back to sessions.
+          }
+
+          const getSessionInfo = async (sessionID: string | undefined): Promise<Record<string, unknown> | undefined> => {
+            if (!sessionID) return undefined
+            try {
+              const raw = (await ctx.session.get({ sessionID })) as unknown
+              if (isRecord(raw) && isRecord(raw.data)) return raw.data as Record<string, unknown>
+              return isRecord(raw) ? (raw as Record<string, unknown>) : undefined
+            } catch {
+              return undefined
+            }
+          }
+          const parent = await getSessionInfo(event.sessionID)
+          const child = await getSessionInfo(continuationID)
+          const modelRef = resolveSubagentModel({
+            explicit,
+            agentModel,
+            sessionModel: parent?.model,
+            continuationModel: child?.model,
+            sameAgent:
+              continuationID !== undefined && child !== undefined && typeof child.agent === "string" && targetAgentID !== undefined
+                ? child.agent === targetAgentID
+                : undefined,
+          })
+          if (!modelRef || !modelRefString(modelRef)) return
+
+          const directory = await resolveRequestDirectory({ sessionID: event.sessionID })
+          const bundle = await loadPolicyForDirectory(directory)
+          const hub = await getHub(false, directory)
+          const decision = checkDispatchGuard({
+            modelRef,
+            hub,
+            config: bundle.routing.config,
+            policy: bundle.policy,
+            now: Date.now(),
+          })
+          if (decision.block) throw new Error(decision.reason)
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("Subagent dispatch blocked:")) throw error
+          log(`dispatch guard skipped: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })
+    }
+
+    return async () => {
       eventController.abort()
       clearTimeout(refreshTimer)
       if (warnPeriodicTimer) clearInterval(warnPeriodicTimer)
+      await dispatchGuardRegistration?.dispose()
+      await guidanceRegistration?.dispose()
+      await agentRegistration?.dispose()
     }
   },
 })

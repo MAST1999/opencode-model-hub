@@ -83,18 +83,24 @@ function sanitizeSnapshot(snapshot: unknown): SanitizedWindow[] {
 /** Sanitize an `account/rateLimits/read` result to quota fields only. */
 export function sanitizeRateLimits(result: unknown): GptQuotaResult {
   if (!isRecord(result)) return { ok: false, limitId: null, ordinaryUsageAllowed: null, windows: [], error: "invalid rateLimits result", source: SOURCE }
+  const hasOrdinary = Object.prototype.hasOwnProperty.call(result, "ordinaryUsageAllowed")
   const ordinary = typeof result.ordinaryUsageAllowed === "boolean" ? result.ordinaryUsageAllowed : null
   const byId = isRecord(result.rateLimitsByLimitId) ? result.rateLimitsByLimitId : undefined
   const chosen =
     (byId?.codex ?? (byId && Object.values(byId).find(isRecord)) ?? result.rateLimits) as unknown
   const limitId = isRecord(chosen) && typeof chosen.limitId === "string" ? chosen.limitId : null
   const windows = sanitizeSnapshot(chosen)
-  if (ordinary === false) {
-    return { ok: false, limitId, ordinaryUsageAllowed: ordinary, windows: [], error: "GPT quota temporarily unavailable", source: SOURCE }
+  // The official schema defines an explicit null permission as unavailable:
+  // never infer ordinary-usage health from percentages or reset times.
+  if (hasOrdinary && ordinary === null) {
+    return { ok: false, limitId, ordinaryUsageAllowed: null, windows: [], error: "GPT quota temporarily unavailable (ordinary usage permission unavailable)", source: SOURCE }
   }
   if (windows.length === 0) {
     return { ok: false, limitId, ordinaryUsageAllowed: ordinary, windows: [], error: "GPT quota temporarily unavailable (no windows)", source: SOURCE }
   }
+  // ordinaryUsageAllowed false is a valid blocked/limited quota state, not a
+  // transport failure: keep the reported windows so callers show them limited
+  // instead of labelling the subscription temporarily unavailable and backing off.
   return { ok: true, limitId, ordinaryUsageAllowed: ordinary, windows, source: SOURCE }
 }
 
@@ -134,7 +140,8 @@ export async function readGptQuota(options: {
     const enc = new TextEncoder()
     proc.stdin.write(enc.encode(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "opencode-model-hub", version: "0.1.0" } } }) + "\n"))
     proc.stdin.write(enc.encode(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n"))
-    proc.stdin.write(enc.encode(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\n"))
+    // Background quota poll: skip the separate reset-credit detail lookup we never use.
+    proc.stdin.write(enc.encode(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } }) + "\n"))
 
     const timeout = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), timeoutMs)

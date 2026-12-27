@@ -1,9 +1,15 @@
 import type { HubSnapshot } from "../../rpc.js"
+import type { ModelIdentity, SubscriptionMapping } from "../../hubDisplay.js"
 import {
   type DisplayCard,
+  type HubFocus,
+  focusSummary,
+  focusedPillText,
   hubCards,
+  hubFocus,
   hubHeaderText,
-  hubPillText,
+  neutralReasonText,
+  toneColor as hubToneColor,
   unavailableLines,
 } from "../../hubFormat.js"
 import type { Ask, UsageModel } from "./model.js"
@@ -11,7 +17,9 @@ import type { Ask, UsageModel } from "./model.js"
 /**
  * Compact Model Hub views for OpenCode Desktop 2.6+.
  * Rings, centered name, 5h/weekly remaining, tiny pace cue and short Go
- * monthly line. Countdowns, rates and projection live on hover only.
+ * monthly line. The header/pill indicator follows the active chat model's
+ * subscription; an unmapped, excluded or unreadable model gets a neutral
+ * Model Hub indicator. Countdowns, rates and projection live on hover only.
  * Loading, unavailable, stale and cooldown states are distinct; no paragraphs,
  * raw ISO timestamps, backend wording or repeated errors (D20).
  */
@@ -26,11 +34,25 @@ export type HubHeaderInput = {
   key: string
   compact: boolean
   open: () => void
+  /** Active chat model metadata; omitted means unknown/unmapped (neutral indicator). */
+  model?: ModelIdentity | null
+  providerIDs?: unknown
+  mapping?: SubscriptionMapping
+  /** Pre-resolved focus (used by tests and memoized renders). */
+  focus?: HubFocus
 }
 
-/** True while there is anything to show in the popover (incl. loading). */
-export function hasHubToShow(hub: HubSnapshot | null): boolean {
-  return hub === null || hub.subscriptions.length > 0
+/** True while there is anything to show in the popover (incl. loading and neutral). */
+export function hasHubToShow(_hub: HubSnapshot | null): boolean {
+  return true
+}
+
+export function resolveHubFocus(
+  hub: HubSnapshot | null,
+  now: number,
+  options: { model?: ModelIdentity | null; providerIDs?: unknown; mapping?: SubscriptionMapping; focus?: HubFocus },
+): HubFocus {
+  return options.focus ?? hubFocus(hub, now, options.model, { providerIDs: options.providerIDs, mapping: options.mapping })
 }
 
 // The compact renderer measures strokes in local ring units.
@@ -41,7 +63,8 @@ function rings(ui: UiLibrary, card: DisplayCard, size: number): UiNode {
   const inset = (size - inner) / 2
   return ui.box({ w: size, h: size, opacity: card.stale ? 0.55 : 1 }, [
     ...(card.weeklyPresent ? [ui.progressCircle({ size, strokeWidth: 1.05, percentage: card.weeklyRemaining, progress: WEEK, track: "surface-3" })] : []),
-    ...(card.shortPresent ? [ui.progressCircle({
+    // Weekly exhausted: no inner ring at all (not an unavailable/empty ring).
+    ...(card.shortVisible ? [ui.progressCircle({
       size: inner, strokeWidth: 1.45, percentage: card.shortRemaining, progress: SHORT,
       track: "surface-3", pin: { left: inset, top: inset },
     })] : []),
@@ -54,6 +77,14 @@ function amount(ui: UiLibrary, value: number | null, pace?: DisplayCard["weeklyP
     size: 13, tabular: true, weight: "medium", textAlign: "center", h: 20,
     color: urgent ? "status-danger" : value === null ? "text-weaker" : "text-chrome",
   })
+}
+
+/** The 5h cell: blank when deliberately suppressed, "—" when genuinely absent. */
+function shortAmount(ui: UiLibrary, card: DisplayCard): UiNode {
+  if (card.shortSuppressed) {
+    return ui.text("", { size: 13, tabular: true, h: 20, textAlign: "center" })
+  }
+  return amount(ui, card.shortVisible ? card.shortRemaining : null, card.shortPace)
 }
 
 function comparison(ui: UiLibrary, cards: DisplayCard[], narrow: boolean): UiNode {
@@ -74,29 +105,42 @@ function comparison(ui: UiLibrary, cards: DisplayCard[], narrow: boolean): UiNod
   return ui.row({ align: "start", justify: "center" }, [
     labels,
     ...cards.map((card) => {
-      const name = card.id === "zai" ? "Z.AI" : card.id === "gpt" ? "GPT" : card.id === "go" ? "Go" : card.name
+      const name = card.id === "zai" ? "Z.AI" : card.id === "go" ? "Go" : card.id === "gpt" ? "GPT" : card.id === "claude" ? "Claude" : card.name
+      const label = card.peakBadge ? `${name} · ${card.peakBadge}` : name
       return ui.col({ key: `model-hub-${card.id}`, w: width, gap: 6, help: card.hover }, [
         ui.row({ justify: "center" }, [rings(ui, card, size)]),
-        ui.text(name, { ...NAME, h: 20 }),
+        ui.text(label, { ...NAME, h: 20 }),
         amount(ui, card.weeklyPresent ? card.weeklyRemaining : null, card.weeklyPace),
-        amount(ui, card.shortPresent ? card.shortRemaining : null, card.shortPace),
+        shortAmount(ui, card),
         ...(monthly ? [amount(ui, card.monthlyRemaining)] : []),
         ...(card.ageText ? [ui.text(card.ageText, { ...SUBTITLE, textAlign: "center", wrap: true })] : []),
       ])
     }),
   ])
 }
-/** Compact session-header item: small rings only, no empty rings on missing data. */
+
+/** Compact session-header indicator: follows the active chat model; neutral Model Hub when no card applies. */
 export function buildHubHeaderItem(ui: UiLibrary, hub: HubSnapshot | null, now: number, input: HubHeaderInput): UiNode {
-  const card = hubCards(hub, now)[0]
-  const hover = card ? `${card.hover}${card.ageText ? `\n${card.ageText}` : ""}` : hub === null ? "Loading…" : "Quota unavailable"
-  const label = `Model Hub · ${hover.replace(/\n/g, " · ")}`
-  const children: UiNode[] = card
-    ? [
-        rings(ui, card, 28),
-        ...(input.compact || !card.shortPresent ? [] : [ui.text(`5h ${Math.round(card.shortRemaining)}%`, { size: 12, tabular: true, color: "text-muted", noWrap: true })]),
-      ]
-    : [ui.text("Hub", { size: 12, color: "text-weaker", noWrap: true })]
+  const focus = resolveHubFocus(hub, now, input)
+  const card = focus.card
+  let hover: string
+  let label: string
+  const children: UiNode[] = []
+  if (card) {
+    hover = `${card.hover}${card.ageText ? `\n${card.ageText}` : ""}`
+    label = `Model Hub · ${card.name} · ${hover.replace(/\n/g, " · ")}`
+    children.push(rings(ui, card, 28))
+    if (!input.compact) {
+      children.push(ui.text(focusSummary(card), {
+        size: 12, tabular: true, noWrap: true, color: hubToneColor(card.tone),
+      }))
+    }
+  } else {
+    const reason = neutralReasonText(focus.reason)
+    hover = `Model Hub · ${reason}`
+    label = hover
+    children.push(ui.text("Model Hub", { size: 12, color: "text-weaker", noWrap: true }))
+  }
   return ui.row({ align: "center" }, [
     ui.row(
       {
@@ -174,7 +218,26 @@ export function buildHubDetails(ui: UiLibrary, model: UsageModel, now: number, i
   ])
 }
 
-/** Narrow-layout pill: human-readable summary, no raw backend text. */
-export function buildHubPillView(hub: HubSnapshot | null, now: number): ComposerPillView | undefined {
-  return { icon: "ring", label: hubPillText(hub, now), title: hubHeaderText(hub, now) }
+/** Narrow-layout pill: follows the active model; neutral Model Hub when no subscription card applies. */
+export function buildHubPillView(
+  hub: HubSnapshot | null,
+  now: number,
+  model?: ModelIdentity | null,
+  options: { providerIDs?: unknown; mapping?: SubscriptionMapping; focus?: HubFocus } = {},
+): ComposerPillView | undefined {
+  const focus = resolveHubFocus(hub, now, { ...options, model })
+  if (focus.card) {
+    const card = focus.card
+    return {
+      icon: "ring",
+      tone: card.tone,
+      label: focusedPillText(card),
+      title: `Model Hub · ${card.name} · ${focusSummary(card)}`,
+    }
+  }
+  return {
+    icon: "ring",
+    label: "Model Hub",
+    title: `Model Hub · ${neutralReasonText(focus.reason)}`,
+  }
 }
