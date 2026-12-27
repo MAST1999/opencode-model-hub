@@ -8,7 +8,7 @@ OpenCode Desktop 2.6 and later, D20, not yet released).
 
 ## Current state
 
-- Repo: https://github.com/MAST1999/opencode-zai-usage (public, MIT)
+- Repo: https://github.com/MAST1999/opencode-model-hub (public, MIT)
 - npm: `opencode-zai-usage-guard` — v0.1.0, `latest`
 - Releases: tag `vX.Y.Z` → Release workflow → tests → tag/version check → tarball
   smoke test → npm publish (trusted publishing) → GitHub Release with the tarball

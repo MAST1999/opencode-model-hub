@@ -6,7 +6,7 @@
 # data/plugins/opencode-zai-usage-guard.yaml, and open a PR
 # ("docs: add opencode-zai-usage-guard to plugins").
 name: opencode-zai-usage-guard
-repo: https://github.com/MAST1999/opencode-zai-usage
-tagline: Z.AI GLM Coding Plan usage in the sidebar, plus agent quota warnings that pause work until the reset.
-description: OpenCode V2 plugin for the Z.AI / GLM Coding Plan. Shows every quota window (5h, weekly, MCP) in the TUI sidebar with used percentage, local-timezone reset times, and a peak/off-peak indicator, refreshed after every agent turn. When a coding window crosses 95%, it warns every agent session on the subscription, including when the reset happens, so they wrap up, pause, and continue on their own after the reset. MCP windows never trigger the pause warning, and it never interrupts a running session.
+repo: https://github.com/MAST1999/opencode-model-hub
+tagline: Subscription usage, quota forecasts, and model routing for OpenCode.
+description: OpenCode V2 plugin with a unified subscription dashboard in the TUI and Desktop, peak-aware quota forecasts, advisory model routing, and a bundled orchestrator.
 min_version: "2.0.0"

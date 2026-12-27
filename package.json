@@ -22,12 +22,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MAST1999/opencode-zai-usage.git"
+    "url": "git+https://github.com/MAST1999/opencode-model-hub.git"
   },
   "bugs": {
-    "url": "https://github.com/MAST1999/opencode-zai-usage/issues"
+    "url": "https://github.com/MAST1999/opencode-model-hub/issues"
   },
-  "homepage": "https://github.com/MAST1999/opencode-zai-usage#readme",
+  "homepage": "https://github.com/MAST1999/opencode-model-hub#readme",
   "exports": {
     ".": "./index.ts",
     "./tui": "./tui.tsx",

@@ -1,4 +1,4 @@
-# opencode-zai-usage
+# OpenCode Model Hub
 
 An [OpenCode](https://opencode.ai) V2 plugin that shows a **Model Hub**
 indicator in the TUI sidebar and in the OpenCode Desktop session header,
@@ -451,7 +451,7 @@ works too):
     "opencode-zai-usage-guard",
     // other accepted forms:
     // "opencode-zai-usage-guard@0.1.0"            (pinned)
-    // "github:MAST1999/opencode-zai-usage"         (straight from git)
+    // "github:MAST1999/opencode-model-hub"         (straight from git)
     // "/absolute/path/to/opencode-zai-usage"       (local checkout)
     // { "package": "opencode-zai-usage-guard", "options": { … } }
   ]
