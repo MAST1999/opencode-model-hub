@@ -308,3 +308,73 @@ describe("Astra effort tuning", () => {
     expect(config.groups["3d"]).toEqual(["openai/gpt-6.3-astra#medium", "openai/gpt-6.3-astra#high"])
   })
 })
+
+describe("weekly-only ChatGPT/Codex applicability in routing", () => {
+  const confirmedBasis =
+    'Official codex app-server reports planType "prolite" and only the Weekly window; 5h is not applicable to this account/quota (not exhausted or 0% remaining). Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit; this establishes only this account/quota, not every Pro plan.'
+  const ambiguousBasis =
+    "Official codex app-server reports only the Weekly window without a sanitized planType; 5h is not reported, not confirmed non-applicable. Do not infer 5h is exhausted or 100% remaining; missing required windows keep this quota incomplete/unknown for routing."
+  const weekly = (overrides: Partial<UsageWindow> = {}) =>
+    window({ id: "weekly", label: "Weekly", usedPercent: 1, remainingPercent: 99, resetAt: RESET_WEEKLY, ...overrides })
+  const gptSub = (overrides: Record<string, unknown> = {}) =>
+    decorateSubscription(
+      sub({
+        id: "gpt",
+        name: "ChatGPT / Codex",
+        level: "",
+        windows: [weekly()],
+        windowApplicability: { planType: "prolite", notApplicable: ["5h"], notReported: [], basis: confirmedBasis },
+        ...overrides,
+      }),
+      [],
+      NOW,
+    )
+  const hubOf = (subscription: ReturnType<typeof gptSub>): HubSnapshot => ({ ok: true, subscriptions: [subscription], fetchedAt: NOW })
+  const gptModel = "openai/gpt-6.3-astra#high"
+  const reasonFor = (hub: HubSnapshot) => {
+    const result = recommend({ model: gptModel }, config, hub, catalog, NOW)
+    return { result, reason: result.discouraged.find((item) => item.model === gptModel)?.reason ?? "" }
+  }
+
+  test("confirmed weekly-only is eligible from the fresh applicable weekly window", () => {
+    const { result, reason } = reasonFor(hubOf(gptSub()))
+    expect(reason).toBe("")
+    expect(result.ordered[0].model).toBe(gptModel)
+    expect(result.ordered[0].reason).toContain("gpt 99% left")
+  })
+
+  test("confirmed weekly-only honors limited, exhausted, stale and unavailable readings", () => {
+    const limited = reasonFor(hubOf(gptSub({ windows: [weekly({ usedPercent: 99, remainingPercent: 1, limited: true })] })))
+    expect(limited.result.ordered).toEqual([])
+    expect(limited.reason).toContain("limited")
+
+    const exhausted = reasonFor(hubOf(gptSub({ windows: [weekly({ usedPercent: 100, remainingPercent: 0 })] })))
+    expect(exhausted.result.ordered).toEqual([])
+    expect(exhausted.reason).toContain("fully exhausted")
+
+    const stale = reasonFor(hubOf({ ...gptSub(), stale: true }))
+    expect(stale.result.ordered).toEqual([])
+    expect(stale.reason).toContain("stale")
+
+    const unavailable = reasonFor({ ok: true, subscriptions: [unavailableSubscription("gpt", "ChatGPT / Codex", "GPT quota unavailable", "codex app-server", NOW)], fetchedAt: NOW })
+    expect(unavailable.result.ordered).toEqual([])
+    expect(unavailable.reason).toContain("unavailable")
+  })
+
+  test("ambiguous weekly-only remains conservative and explains not-reported 5h", () => {
+    const ambiguous = gptSub({
+      windowApplicability: { planType: null, notApplicable: [], notReported: ["5h"], basis: ambiguousBasis },
+    })
+    const { result, reason } = reasonFor(hubOf(ambiguous))
+    expect(result.ordered).toEqual([])
+    expect(reason).toContain("missing required windows (5h)")
+    expect(reason).toContain("5h not reported (not confirmed non-applicable)")
+    expect(reason).toContain("never assumed healthy")
+  })
+
+  test("policy summary documents positive applicability versus ambiguous omissions", () => {
+    const { result } = reasonFor(hubOf(gptSub()))
+    expect(result.policySummary.join(" ")).toContain("positively establishes as not applicable")
+    expect(result.policySummary.join(" ")).toContain("ambiguous missing windows stay incomplete")
+  })
+})

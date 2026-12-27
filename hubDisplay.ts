@@ -1,4 +1,4 @@
-import type { HubWindow } from "./rpc.js"
+import type { HubWindow, WindowApplicability } from "./rpc.js"
 import { matchesWidgetProvider, widgetProviderIDs } from "./usage.js"
 
 /** GUI-safe Model Hub display helpers (no Intl; shared by Desktop/TUI). */
@@ -46,21 +46,39 @@ export function ringWindows(windows: readonly HubWindow[]): { outer: HubWindow |
   return { outer, inner }
 }
 
-export function requiredWindowIDs(subscriptionID: string): string[] {
-  return subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"]
+type RequiredWindowSource = {
+  id: string
+  windows: readonly { id: string; kind: string; resetAt: number | null; displayOnly?: boolean }[]
+  windowApplicability?: WindowApplicability
 }
 
-export function hasRequiredWindows(
-  subscription: { id: string; windows: readonly { id: string; kind: string; resetAt: number | null; displayOnly?: boolean }[] },
-): boolean {
-  return requiredWindowIDs(subscription.id).every((needed) =>
-    subscription.windows.some((window) =>
-      (needed === "5h" ? isShortWindow(window.id) : window.id === needed) &&
-      window.kind !== "mcp" &&
-      !window.displayOnly &&
-      window.resetAt !== null,
-    ),
+/**
+ * Windows a subscription must report. Only windows the official provider
+ * positively established as not applicable (e.g. 5h on a confirmed
+ * weekly-only Codex quota) are removed; ambiguous omissions still required.
+ */
+export function requiredWindowIDs(subscriptionID: string, applicability?: WindowApplicability): string[] {
+  const base = subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"]
+  if (!applicability || applicability.notApplicable.length === 0) return base
+  return base.filter((needed) => !applicability.notApplicable.some((omitted) => (needed === "5h" ? isShortWindow(omitted) : omitted === needed)))
+}
+
+/** Required windows that are missing or have no reset time. */
+export function missingRequiredWindowIDs(subscription: RequiredWindowSource): string[] {
+  return requiredWindowIDs(subscription.id, subscription.windowApplicability).filter(
+    (needed) =>
+      !subscription.windows.some(
+        (window) =>
+          (needed === "5h" ? isShortWindow(window.id) : window.id === needed) &&
+          window.kind !== "mcp" &&
+          !window.displayOnly &&
+          window.resetAt !== null,
+      ),
   )
+}
+
+export function hasRequiredWindows(subscription: RequiredWindowSource): boolean {
+  return missingRequiredWindowIDs(subscription).length === 0
 }
 
 /* ------------------------------------------------------------------ *

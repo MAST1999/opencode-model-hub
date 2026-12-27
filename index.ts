@@ -693,6 +693,14 @@ export default Plugin.define({
         status: "ok",
         level: "",
         windows,
+        // Sanitized official plan/window applicability only: never infer an
+        // omitted 5h window from percentages or substitute 0%/100%.
+        windowApplicability: {
+          planType: result.planType,
+          notApplicable: [...result.notApplicableWindows],
+          notReported: [...result.notReportedWindows],
+          basis: result.applicabilityBasis,
+        },
         fetchedAt: now,
         source: result.source,
         stale: false,
@@ -1876,7 +1884,7 @@ export default Plugin.define({
       tool.add({
         name: "usage_snapshot",
         description:
-          "Primary usage check before EVERY delegation or worker launch (including small/single tasks, parallel batches, retries, follow-ups, continuations, and inherited/default selections): take a fresh reading here (or /model-hub in the UI), then call model_recommendations to choose eligible models. Read a fresh Model Hub quota snapshot across all connected subscriptions (Z.AI Coding Plan, OpenCode Go, ChatGPT/Codex, Gemini, Claude): remaining 5h/rolling, weekly and monthly windows with ISO reset times, limited flags, pace, recent and sustainable burn rates, baseline/peak-adjusted projections, effective remaining capacity, peak/soon status with time to change, multiplier and advice from configured per-model schedules (no confirmed schedule is unknown, not off-peak), and explicit unavailability. Never assign exhausted/limited or unknown/stale/incomplete/unavailable quotas; an agent default or inherited model must not bypass this check. Effective OpenCode policy and folder .opencode/model-routing.jsonc restrictions are applied for the session working directory: excluded subscriptions are not queried and report explicit exclusion. Unavailable or unmapped subscriptions are never assumed healthy. Use format: 'json' for the full machine-readable snapshot. force defaults to true so agents act on a fresh reading.",
+          "Primary usage check before EVERY delegation or worker launch (including small/single tasks, parallel batches, retries, follow-ups, continuations, and inherited/default selections): take a fresh reading here (or /model-hub in the UI), then call model_recommendations to choose eligible models. Read a fresh Model Hub quota snapshot across all connected subscriptions (Z.AI Coding Plan, OpenCode Go, ChatGPT/Codex, Gemini, Claude): remaining 5h/rolling, weekly and monthly windows with ISO reset times, limited flags, pace, recent and sustainable burn rates, baseline/peak-adjusted projections, effective remaining capacity, peak/soon status with time to change, multiplier and advice from configured per-model schedules (no confirmed schedule is unknown, not off-peak), and explicit unavailability. Never assign exhausted/limited or unknown/stale/incomplete/unavailable quotas; an agent default or inherited model must not bypass this check. Effective OpenCode policy and folder .opencode/model-routing.jsonc restrictions are applied for the session working directory: excluded subscriptions are not queried and report explicit exclusion. Unavailable or unmapped subscriptions are never assumed healthy. A weekly-only ChatGPT/Codex reading may have no applicable 5h limit (some Pro quotas); never infer an exhausted or 100% 5h window, read windowApplicability in JSON and the Window applicability line in text to distinguish not applicable from merely not reported (ambiguous omissions stay incomplete). Use format: 'json' for the full machine-readable snapshot. force defaults to true so agents act on a fresh reading.",
         input: {
           type: "object",
           properties: {

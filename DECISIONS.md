@@ -1141,3 +1141,11 @@ author's own Desktop.
   `gui/init.js`) and an isolated scratch `opencode-desktop --plugin-index`
   showing one `zai-usage.model-hub` slot/popover and no load errors; no
   shared service restart, config/private-file access, commit or push.
+
+- **D40 — explain unreported five-hour ChatGPT/Codex windows.** The
+  Codex 0.180 app-server schema exposes an allowlisted plan type and nullable
+  quota windows, but no explicit applicability flag. Text and JSON
+  `usage_snapshot` output explain that some Pro Codex quotas may be
+  weekly-only. A null window, even on Pro Lite, means not reported; no
+  percentage is fabricated and routing still requires the missing window.
+  The server and UI share the required-window checks.

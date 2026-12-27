@@ -150,15 +150,20 @@ function ringWindows(windows) {
   const inner = coding.find((window) => window.id === "5h" || window.id === "rolling") ?? coding.find((window) => isShortWindow(window.id)) ?? null;
   return { outer, inner };
 }
-function requiredWindowIDs(subscriptionID) {
-  return subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"];
+function requiredWindowIDs(subscriptionID, applicability) {
+  const base = subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"];
+  if (!applicability || applicability.notApplicable.length === 0) return base;
+  return base.filter((needed) => !applicability.notApplicable.some((omitted) => needed === "5h" ? isShortWindow(omitted) : omitted === needed));
 }
-function hasRequiredWindows(subscription) {
-  return requiredWindowIDs(subscription.id).every(
-    (needed) => subscription.windows.some(
+function missingRequiredWindowIDs(subscription) {
+  return requiredWindowIDs(subscription.id, subscription.windowApplicability).filter(
+    (needed) => !subscription.windows.some(
       (window) => (needed === "5h" ? isShortWindow(window.id) : window.id === needed) && window.kind !== "mcp" && !window.displayOnly && window.resetAt !== null
     )
   );
+}
+function hasRequiredWindows(subscription) {
+  return missingRequiredWindowIDs(subscription).length === 0;
 }
 function normalizedModelIdentity(input) {
   if (!input) return null;
@@ -360,6 +365,9 @@ function hoverDetail(sub, now) {
     if (rates) lines.push(rates);
   }
   if (sub.windows.some((w) => !w.displayOnly && w.rollingUncertainty)) lines.push("5h rolling window, estimate only");
+  const applicability = sub.windowApplicability;
+  if (applicability && applicability.notApplicable.includes("5h")) lines.push("5h not applicable on this weekly-only quota");
+  else if (applicability && applicability.notReported.length > 0) lines.push(`Not reported: ${applicability.notReported.join(", ")} (not confirmed non-applicable)`);
   if (!hasRequiredWindows(sub)) lines.push("Partial quota: some windows were not reported");
   return lines.join("\n");
 }

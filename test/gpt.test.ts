@@ -53,6 +53,9 @@ describe("official codex app-server GPT adapter (fake process)", () => {
     expect(argvLog).toEqual([["/usr/bin/codex", "app-server"]])
     expect(out.ok).toBe(true)
     expect(out.limitId).toBe("codex")
+    expect(out.planType).toBe("plus")
+    expect(out.notApplicableWindows).toEqual([])
+    expect(out.notReportedWindows).toEqual([])
     expect(out.ordinaryUsageAllowed).toBe(true)
     expect(out.windows).toEqual([
       { id: "5h", label: "5h", kind: "coding", usedPercent: 49, windowDurationMins: 300, resetsAtSeconds: Math.floor(NOW / 1000) + 3600 },
@@ -75,6 +78,10 @@ describe("official codex app-server GPT adapter (fake process)", () => {
     expect(out.windows).toHaveLength(1)
     expect(out.windows[0].id).toBe("5h")
     expect(out.windows.some((w) => w.id === "weekly")).toBe(false)
+    expect(out.planType).toBeNull()
+    expect(out.notApplicableWindows).toEqual([])
+    expect(out.notReportedWindows).toEqual(["weekly"])
+    expect(out.applicabilityBasis).toContain("Weekly is not reported, not confirmed non-applicable")
   })
 
   test("ordinaryUsageAllowed false keeps reported windows marked limited, not temporarily unavailable", async () => {
@@ -111,6 +118,81 @@ describe("official codex app-server GPT adapter (fake process)", () => {
       { id: "weekly", label: "Weekly", kind: "coding", usedPercent: 0, windowDurationMins: 10080, resetsAtSeconds: Math.floor(NOW / 1000) + 604800 },
     ])
     expect(out.windows.some((w) => w.id === "5h")).toBe(false)
+    // No planType in this fixture: the missing 5h is ambiguous, not confirmed non-applicable.
+    expect(out.planType).toBeNull()
+    expect(out.notApplicableWindows).toEqual([])
+    expect(out.notReportedWindows).toEqual(["5h"])
+    expect(out.applicabilityBasis).toContain("5h is not reported, not confirmed non-applicable")
+    expect(out.applicabilityBasis).toContain("Do not infer a missing window is exhausted or 100% remaining")
+  })
+
+  test("live Pro Lite weekly-only shape does not establish whether 5h applies", async () => {
+    const liveShape = {
+      ordinaryUsageAllowed: true,
+      rateLimits: {
+        limitId: "codex",
+        planType: "prolite",
+        primary: { usedPercent: 1, windowDurationMins: 10080, resetsAt: Math.floor(NOW / 1000) + 604800 },
+        secondary: null,
+      },
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          planType: "prolite",
+          primary: { usedPercent: 1, windowDurationMins: 10080, resetsAt: Math.floor(NOW / 1000) + 604800 },
+          secondary: null,
+        },
+      },
+    }
+    const out = await readGptQuota({ spawn: fakeSpawn([resultLine(liveShape)]) })
+    expect(out.ok).toBe(true)
+    expect(out.planType).toBe("prolite")
+    expect(out.windows.map((w) => w.id)).toEqual(["weekly"])
+    expect(out.notApplicableWindows).toEqual([])
+    expect(out.notReportedWindows).toEqual(["5h"])
+    expect(out.applicabilityBasis).toContain("5h is not reported, not confirmed non-applicable")
+    expect(out.applicabilityBasis).toContain("Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit")
+  })
+
+  test("weekly-only with other plan types also stays ambiguous", async () => {
+    const weekly = { usedPercent: 5, windowDurationMins: 10080, resetsAt: Math.floor(NOW / 1000) + 604800 }
+    for (const planType of [undefined, "not-a-real-plan-secret", "plus", "pro"]) {
+      const raw = {
+        ordinaryUsageAllowed: true,
+        rateLimits: { limitId: "codex", ...(planType ? { planType } : {}), primary: weekly, secondary: null },
+      }
+      const out = await readGptQuota({ spawn: fakeSpawn([resultLine(raw)]) })
+      expect(out.ok).toBe(true)
+      expect(out.planType).toBe(planType === "plus" || planType === "pro" ? planType : null)
+      expect(out.notApplicableWindows).toEqual([])
+      expect(out.notReportedWindows).toEqual(["5h"])
+      expect(JSON.stringify(out)).not.toContain("not-a-real-plan-secret")
+    }
+  })
+
+  test("unparsed secondary window stays not reported", () => {
+    const weekly = { usedPercent: 5, windowDurationMins: 10080, resetsAt: Math.floor(NOW / 1000) + 604800 }
+    const out = sanitizeRateLimits({
+      ordinaryUsageAllowed: true,
+      rateLimits: { limitId: "codex", planType: "prolite", primary: weekly, secondary: { usedPercent: null, windowDurationMins: 300 } },
+    })
+    expect(out.ok).toBe(true)
+    expect(out.notApplicableWindows).toEqual([])
+    expect(out.notReportedWindows).toEqual(["5h"])
+    expect(out.applicabilityBasis).toContain("not reported, not confirmed non-applicable")
+  })
+
+  test("planType is reported only from the sanitized allowlist and never leaks limit names or account data", () => {
+    const weekly = { usedPercent: 5, windowDurationMins: 10080, resetsAt: Math.floor(NOW / 1000) + 604800 }
+    const out = sanitizeRateLimits({
+      accountId: "acct_secret",
+      ordinaryUsageAllowed: true,
+      rateLimits: { limitId: "codex", limitName: "secret-plan-name", planType: "pro", primary: weekly, secondary: null },
+    })
+    expect(out.planType).toBe("pro")
+    const serialized = JSON.stringify(out)
+    expect(serialized).not.toContain("acct_secret")
+    expect(serialized).not.toContain("secret-plan-name")
   })
 
   test("background poll asks app-server to skip reset-credit detail lookup", async () => {

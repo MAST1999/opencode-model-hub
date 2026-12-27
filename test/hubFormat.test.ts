@@ -49,6 +49,38 @@ describe("hubFormat shared view data for 3 providers and single windows", () => 
     expect(hubPillText(snapshot, NOW)).toBe("GPT 51%")
   })
 
+  test("weekly-only GPT applicability distinguishes confirmed non-applicable from not-reported", () => {
+    const weekly = w({ id: "weekly", label: "Weekly", usedPercent: 1, remainingPercent: 99, resetAt: NOW + 7 * 86_400_000 })
+    const make = (windowApplicability: NonNullable<ReturnType<typeof decorateSubscription>["windowApplicability"]>) =>
+      decorateSubscription(
+        { id: "gpt", name: "ChatGPT / Codex", status: "ok", level: "", windows: [weekly], windowApplicability, fetchedAt: NOW, source: "x", stale: false, integration: "x" },
+        [],
+        NOW,
+      )
+    const confirmed = make({
+      planType: "prolite",
+      notApplicable: ["5h"],
+      notReported: [],
+      basis: 'Official codex app-server reports planType "prolite" and only the Weekly window; 5h is not applicable to this account/quota (not exhausted or 0% remaining). Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit; this establishes only this account/quota, not every Pro plan.',
+    })
+    const [confirmedCard] = hubCards({ ok: true, subscriptions: [confirmed], fetchedAt: NOW }, NOW)
+    expect(confirmedCard.partial).toBe(false)
+    expect(confirmedCard.weeklyRemaining).toBe(99)
+    expect(confirmedCard.hover).toContain("5h not applicable on this weekly-only quota")
+    expect(confirmedCard.hover).not.toContain("Partial quota")
+
+    const ambiguous = make({
+      planType: null,
+      notApplicable: [],
+      notReported: ["5h"],
+      basis: "Official codex app-server reports only the Weekly window without a sanitized planType; 5h is not reported, not confirmed non-applicable. Do not infer 5h is exhausted or 100% remaining; missing required windows keep this quota incomplete/unknown for routing.",
+    })
+    const [ambiguousCard] = hubCards({ ok: true, subscriptions: [ambiguous], fetchedAt: NOW }, NOW)
+    expect(ambiguousCard.partial).toBe(true)
+    expect(ambiguousCard.hover).toContain("Not reported: 5h (not confirmed non-applicable)")
+    expect(ambiguousCard.hover).toContain("Partial quota: some windows were not reported")
+  })
+
   test("unavailable GPT with fetchedAt 0 has no fabricated age", () => {
     const snapshot = {
       ok: true,

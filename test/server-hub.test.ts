@@ -321,9 +321,9 @@ describe("actual request path: fake fetch + fake clock", () => {
   test("GPT blocked permission keeps limited windows fresh; null permission is unavailable; weekly-only is partial", async () => {
     limits = { body: limitsOK }
     const resetSecs = Math.floor(clock / 1000)
-    const codexResult = (ordinaryUsageAllowed: boolean | null, primary: unknown, secondary: unknown) => ({
+    const codexResult = (ordinaryUsageAllowed: boolean | null, primary: unknown, secondary: unknown, planType?: string) => ({
       ordinaryUsageAllowed,
-      rateLimitsByLimitId: { codex: { limitId: "codex", primary, secondary } },
+      rateLimitsByLimitId: { codex: { limitId: "codex", ...(planType ? { planType } : {}), primary, secondary } },
     })
     const both = () => ({
       primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: resetSecs + 3600 },
@@ -360,7 +360,74 @@ describe("actual request path: fake fetch + fake clock", () => {
     expect(weeklyOnly.stale).toBe(false)
     expect(weeklyOnly.windows.map((w) => w.id)).toEqual(["weekly"])
     expect(weeklyOnly.windows.some((w) => w.id === "5h")).toBe(false)
+    expect(weeklyOnly.windowApplicability?.notReported).toEqual(["5h"])
     expect(headroomOf(weeklyOnly)).toBeNull()
+  })
+  test("Pro Lite reports the weekly quota and explains the omitted five-hour window", async () => {
+    limits = { body: limitsOK }
+    const resetSecs = Math.floor(clock / 1000)
+    const weekly = (usedPercent: number) => ({
+      usedPercent,
+      windowDurationMins: 10080,
+      resetsAt: resetSecs + 604800,
+    })
+    gptResult = {
+      ordinaryUsageAllowed: true,
+      rateLimitsByLimitId: { codex: { limitId: "codex", planType: "prolite", primary: weekly(1), secondary: null } },
+    }
+    const hub = (await rpc.getHub({ force: true })) as HubSnapshot
+    const gpt = hub.subscriptions.find((s) => s.id === "gpt")!
+    expect(gpt.status).toBe("ok")
+    expect(gpt.windows.map((w) => w.id)).toEqual(["weekly"])
+    expect(gpt.windowApplicability).toEqual({
+      planType: "prolite",
+      notApplicable: [],
+      notReported: ["5h"],
+      basis: expect.stringContaining("5h is not reported, not confirmed non-applicable"),
+    })
+    expect(headroomOf(gpt)).toBeNull()
+
+    const text = (await tools.get("usage_snapshot")!({ force: true })) as { content: string }
+    expect(text.content).toContain("Window applicability: incomplete (5h not reported, not confirmed non-applicable)")
+    expect(text.content).toContain("Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit")
+    expect(text.content).toContain("headroom unknown")
+    expect(text.content).not.toMatch(/5h:\s*0%/)
+
+    const json = JSON.parse((await tools.get("usage_snapshot")!({ format: "json", force: true })).content) as HubSnapshot
+    const jsonGpt = json.subscriptions.find((s) => s.id === "gpt")!
+    expect(jsonGpt.windowApplicability).toEqual(gpt.windowApplicability)
+
+    // Keep reported limited and exhausted weekly values visible even when health is incomplete.
+    gptResult = {
+      ordinaryUsageAllowed: false,
+      rateLimitsByLimitId: { codex: { limitId: "codex", planType: "prolite", primary: weekly(1), secondary: null } },
+    }
+    const limited = (await rpc.getHub({ force: true })) as HubSnapshot
+    const limitedGpt = limited.subscriptions.find((s) => s.id === "gpt")!
+    expect(limitedGpt.windows[0].limited).toBe(true)
+    expect(headroomOf(limitedGpt)).toBeNull()
+
+    gptResult = {
+      ordinaryUsageAllowed: true,
+      rateLimitsByLimitId: { codex: { limitId: "codex", planType: "prolite", primary: weekly(100), secondary: null } },
+    }
+    const exhausted = (await rpc.getHub({ force: true })) as HubSnapshot
+    const exhaustedGpt = exhausted.subscriptions.find((s) => s.id === "gpt")!
+    expect(exhaustedGpt.windows[0].remainingPercent).toBe(0)
+    expect(headroomOf(exhaustedGpt)).toBeNull()
+
+    // Restore a normal reading for later tests.
+    gptResult = {
+      ordinaryUsageAllowed: true,
+      rateLimitsByLimitId: {
+        codex: {
+          limitId: "codex",
+          planType: "plus",
+          primary: { usedPercent: 49, windowDurationMins: 300, resetsAt: resetSecs + 3600 },
+          secondary: { usedPercent: 23, windowDurationMins: 10080, resetsAt: resetSecs + 604800 },
+        },
+      },
+    }
   })
   test("legacy fixed-percentage warnings are off; ahead-of-pace notices dedup per session/provider/window/cycle", async () => {
     const simulated = await rpc.simulate({ usedPercent: 97 })

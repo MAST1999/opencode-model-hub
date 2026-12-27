@@ -195,6 +195,22 @@ const peakSummary = {
   additionalProperties: false,
 } as const
 
+const windowApplicability = {
+  type: "object",
+  properties: {
+    /** Sanitized official plan tier (e.g. "prolite"); null when absent/unknown. */
+    planType: { type: ["string", "null"] },
+    /** Binding windows positively established as not applicable (e.g. ["5h"] for a confirmed weekly-only quota). */
+    notApplicable: { type: "array", items: { type: "string" } },
+    /** Missing binding windows not confirmed non-applicable; they keep a quota incomplete/unknown. */
+    notReported: { type: "array", items: { type: "string" } },
+    /** Sanitized explanation grounded in the official response; safe for agents. */
+    basis: { type: "string" },
+  },
+  required: ["planType", "notApplicable", "notReported", "basis"],
+  additionalProperties: false,
+} as const
+
 const subscriptionSnapshot = {
   type: "object",
   properties: {
@@ -203,6 +219,8 @@ const subscriptionSnapshot = {
     status: { type: "string", enum: ["ok", "unavailable", "error"] },
     level: { type: "string" },
     windows: { type: "array", items: hubWindow },
+    /** Official provider-reported window applicability metadata (currently ChatGPT/Codex). */
+    windowApplicability: windowApplicability,
     error: { type: "string" },
     fetchedAt: { type: "number" },
     source: { type: "string" },
@@ -417,12 +435,25 @@ export type PeakSummary = {
   models: PeakModelInfo[]
 }
 
+export type WindowApplicability = {
+  /** Sanitized official plan tier (e.g. "prolite"); null when absent/unknown. */
+  planType: string | null
+  /** Binding windows positively established as not applicable for this account/quota. */
+  notApplicable: string[]
+  /** Missing binding windows not confirmed non-applicable; routing stays conservative. */
+  notReported: string[]
+  /** Sanitized explanation grounded in the official response. */
+  basis: string
+}
+
 export type SubscriptionSnapshot = {
   id: string
   name: string
   status: "ok" | "unavailable" | "error"
   level: string
   windows: HubWindow[]
+  /** Official provider-reported applicability metadata; absent for adapters without one. */
+  windowApplicability?: WindowApplicability
   error?: string
   fetchedAt: number
   source: string

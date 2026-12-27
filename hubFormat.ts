@@ -198,6 +198,9 @@ export function hoverDetail(sub: SubscriptionSnapshot, now: number): string {
     if (rates) lines.push(rates)
   }
   if (sub.windows.some((w) => !w.displayOnly && w.rollingUncertainty)) lines.push("5h rolling window, estimate only")
+  const applicability = sub.windowApplicability
+  if (applicability && applicability.notApplicable.includes("5h")) lines.push("5h not applicable on this weekly-only quota")
+  else if (applicability && applicability.notReported.length > 0) lines.push(`Not reported: ${applicability.notReported.join(", ")} (not confirmed non-applicable)`)
   if (!hasRequiredWindows(sub)) lines.push("Partial quota: some windows were not reported")
   return lines.join("\n")
 }

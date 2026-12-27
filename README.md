@@ -24,7 +24,7 @@ subscription:
 | --- | --- | --- |
 | Z.AI Coding Plan | Z.AI monitor quota API (existing key resolution unchanged) | 5h, weekly, monthly and MCP (monthly and MCP are display only) |
 | OpenCode Go | OpenCode's supported `GET /api/experimental/usage/limits` | rolling 5h, weekly, monthly (monthly matters) |
-| ChatGPT / Codex | Official local `codex app-server` stdio JSONL (`initialize` → `initialized` → `account/rateLimits/read`) | 5h (300 min) and weekly (10080 min) windows from `rateLimitsByLimitId.codex` or `rateLimits`; only sanitized quota fields, no account IDs or credential files |
+| ChatGPT / Codex | Official local `codex app-server` stdio JSONL (`initialize` → `initialized` → `account/rateLimits/read`) | 5h (300 min) and weekly (10080 min) windows from `rateLimitsByLimitId.codex` or `rateLimits`; only sanitized quota fields (including allowlisted `planType` and window applicability), no account IDs, limit names or credential files. Some Pro Codex quotas may be weekly-only. Codex does not explicitly confirm applicability, so an omitted five-hour window is shown as not reported (`notReported: ["5h"]`), never as exhausted or 100% left. Routing keeps the reading incomplete. |
 | Gemini | Reserved adapter on the same supported integration | unavailable until a supported quota API exists |
 | Claude | Opt-in Claude Code `statusLine` JSON bridge (official `rate_limits.five_hour` / `rate_limits.seven_day`: `used_percentage`, `resets_at`) | 5h and weekly; only read for folders with `claudeUsage: true` whose effective policy allows `claude-agent` |
 
@@ -85,7 +85,12 @@ Four Model Hub tools are available to agents:
   configs/comments/restrictions. No eligible catalog means no proposal.
 
 - `usage_snapshot` — fresh (`force` defaults to `true`) quota snapshot over
-  all subscriptions, with pace, rates and projections.
+  all subscriptions, with pace, rates and projections. ChatGPT/Codex JSON
+  includes `windowApplicability` (`planType`, `notApplicable`, `notReported`,
+  `basis`), and text includes a `Window applicability:` line when an expected
+  window is omitted: a weekly-only plan such as some Pro Codex quotas may have
+  no applicable 5h limit (never assume 5h is exhausted or 100% left), while an
+  unconfirmed omission stays not-reported and incomplete for routing.
 - `model_catalog` — configured models, strengths, costs, variants, groups and
   per-agent ordered preferences, validated against the live model catalog
   when available.

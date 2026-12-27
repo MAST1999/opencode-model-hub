@@ -21,6 +21,7 @@ import {
   hubToolText,
   isShortWindow,
   isWeeklyWindow,
+  missingRequiredWindowIDs,
   paceMarker,
   paceOf,
   projectExhaustion,
@@ -304,5 +305,103 @@ describe("regression: required windows, limited, stale and detailed tool text", 
     expect(detail.split("\n").length).toBeGreaterThan(2)
     expect(detail).toContain("LIMITED")
     expect(detail).toContain("resets 2026-12-30T12:00:00.000Z")
+  })
+})
+
+describe("weekly-only ChatGPT/Codex applicability", () => {
+  const basis =
+    'Official codex app-server reports planType "prolite" and only the Weekly window; 5h is not applicable to this account/quota (not exhausted or 0% remaining). Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit; this establishes only this account/quota, not every Pro plan.'
+  const weekly = () => window({ id: "weekly", label: "Weekly", usedPercent: 1, remainingPercent: 99, resetAt: RESET_WEEKLY })
+  const confirmed = () =>
+    decorateSubscription(
+      sub({
+        id: "gpt", name: "ChatGPT / Codex", level: "",
+        windows: [weekly()],
+        windowApplicability: { planType: "prolite", notApplicable: ["5h"], notReported: [], basis },
+      }),
+      [],
+      NOW,
+    )
+
+  test("confirmed weekly-only uses the weekly window and explains 5h is not applicable, never 0% or exhausted", () => {
+    const gpt = confirmed()
+    expect(hasRequiredWindows(gpt)).toBe(true)
+    expect(missingRequiredWindowIDs(gpt)).toEqual([])
+    expect(headroomOf(gpt)).toBe(99)
+    const snapshot: HubSnapshot = { ok: true, subscriptions: [gpt], fetchedAt: NOW }
+    const rows = compareSubscriptions(snapshot, NOW)
+    expect(rows[0].headroom).toBe(99)
+    expect(rows[0].note).not.toContain("incomplete")
+    const text = hubToolText(snapshot, NOW)
+    expect(text).toContain("Window applicability: weekly-only (5h not applicable)")
+    expect(text).toContain("not exhausted or 0% remaining")
+    expect(text).toContain("Some weekly-only ChatGPT/Codex plans, such as some Pro quotas, may have no 5h limit")
+    expect(text).toContain("not every Pro plan")
+    expect(text).not.toContain("headroom unknown")
+    expect(text).not.toMatch(/5h:\s*0%/)
+    expect(hubRows(snapshot, NOW)[0].detail).toContain("Window applicability: weekly-only (5h not applicable)")
+    expect(hubRows(snapshot, NOW)[0].rings.startsWith("●")).toBe(true)
+  })
+
+  test("confirmed weekly-only still requires the weekly reset and respects limited/exhausted", () => {
+    const noReset = decorateSubscription(
+      sub({
+        id: "gpt", name: "ChatGPT / Codex", level: "",
+        windows: [window({ id: "weekly", label: "Weekly", usedPercent: 1, remainingPercent: 99, resetAt: null })],
+        windowApplicability: { planType: "prolite", notApplicable: ["5h"], notReported: [], basis },
+      }),
+      [],
+      NOW,
+    )
+    expect(hasRequiredWindows(noReset)).toBe(false)
+    expect(missingRequiredWindowIDs(noReset)).toEqual(["weekly"])
+    expect(headroomOf(noReset)).toBeNull()
+
+    const limited = decorateSubscription(
+      sub({
+        id: "gpt", name: "ChatGPT / Codex", level: "",
+        windows: [window({ id: "weekly", label: "Weekly", usedPercent: 99, remainingPercent: 1, resetAt: RESET_WEEKLY, limited: true })],
+        windowApplicability: { planType: "prolite", notApplicable: ["5h"], notReported: [], basis },
+      }),
+      [],
+      NOW,
+    )
+    expect(headroomOf(limited)).toBe(0)
+
+    const exhausted = decorateSubscription(
+      sub({
+        id: "gpt", name: "ChatGPT / Codex", level: "",
+        windows: [window({ id: "weekly", label: "Weekly", usedPercent: 100, remainingPercent: 0, resetAt: RESET_WEEKLY })],
+        windowApplicability: { planType: "prolite", notApplicable: ["5h"], notReported: [], basis },
+      }),
+      [],
+      NOW,
+    )
+    expect(headroomOf(exhausted)).toBe(0)
+  })
+
+  test("ambiguous weekly-only stays incomplete and says 5h not reported, not confirmed non-applicable", () => {
+    const ambiguousBasis =
+      "Official codex app-server reports only the Weekly window without a sanitized planType; 5h is not reported, not confirmed non-applicable. Do not infer 5h is exhausted or 100% remaining; missing required windows keep this quota incomplete/unknown for routing."
+    const gpt = decorateSubscription(
+      sub({
+        id: "gpt", name: "ChatGPT / Codex", level: "",
+        windows: [weekly()],
+        windowApplicability: { planType: null, notApplicable: [], notReported: ["5h"], basis: ambiguousBasis },
+      }),
+      [],
+      NOW,
+    )
+    expect(hasRequiredWindows(gpt)).toBe(false)
+    expect(missingRequiredWindowIDs(gpt)).toEqual(["5h"])
+    expect(headroomOf(gpt)).toBeNull()
+    const snapshot: HubSnapshot = { ok: true, subscriptions: [gpt], fetchedAt: NOW }
+    const text = hubToolText(snapshot, NOW)
+    expect(text).toContain("Window applicability: incomplete (5h not reported, not confirmed non-applicable)")
+    expect(text).toContain("Do not infer 5h is exhausted or 100% remaining")
+    expect(text).toContain("missing required windows keep this quota incomplete/unknown for routing")
+    expect(text).toContain("headroom unknown: incomplete quota: missing required window (5h); 5h not reported, not confirmed non-applicable")
+    expect(text).not.toMatch(/5h:\s*0%/)
+    expect(hubRows(snapshot, NOW)[0].detail).toContain("partial quota: missing 5h; never assume healthy")
   })
 })

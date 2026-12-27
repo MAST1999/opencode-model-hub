@@ -2,7 +2,7 @@ import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { bindingWindows, hasRequiredWindows, headroomOf, requiredWindowIDs, type HubSnapshot } from "./hub.js"
+import { bindingWindows, hasRequiredWindows, headroomOf, missingRequiredWindowIDs, type HubSnapshot } from "./hub.js"
 import {
   DEFAULT_NEAR_PEAK_MINUTES,
   mergePeakPartials,
@@ -858,7 +858,10 @@ export function healthOfSubscription(id: string, hub: HubSnapshot): Subscription
     return { status: "unknown", headroom: null, reason: `${id} reading is stale after a failed refresh; never assumed healthy` }
   }
   if (!hasRequiredWindows(found)) {
-    return { status: "unknown", headroom: null, reason: `${id} is missing required windows (${requiredWindowIDs(id).join(", ")}); never assumed healthy` }
+    const missing = missingRequiredWindowIDs(found)
+    const notReported = (found.windowApplicability?.notReported ?? []).filter((window) => missing.includes(window))
+    const ambiguity = notReported.length > 0 ? `; ${notReported.join(", ")} not reported (not confirmed non-applicable) — provider applicability metadata did not establish it as omitted` : ""
+    return { status: "unknown", headroom: null, reason: `${id} is missing required windows (${missing.join(", ")})${ambiguity}; never assumed healthy` }
   }
   const headroom = headroomOf(found)
   if (headroom === null) return { status: "unknown", headroom: null, reason: `${id} reported no binding coding quota; never assumed healthy` }
@@ -933,6 +936,7 @@ export function recommend(
     "Ineligible only when a model is blocked by effective policy, or a subscription is unavailable, stale, incomplete, limited or fully exhausted",
     "Ahead-of-pace warnings are advisory notices to each session, never automatic demotion",
     "ZAI MCP and monthly windows are display only; Go monthly matters",
+    "Only windows the official provider positively establishes as not applicable (such as 5h on a confirmed weekly-only ChatGPT/Codex quota) are omitted from required checks; ambiguous missing windows stay incomplete and never assumed healthy",
     "Models with quota unknown (explicitly unknown, no usage adapter) are usable when allowed; their quota is never assumed healthy",
     "Peak burn comes only from configured per-model/provider schedules; an unknown schedule is not treated as off-peak. Observed usage is never re-charged; effective capacity and peak-adjusted forecasts are estimates.",
     ...(policy?.summary ?? []),

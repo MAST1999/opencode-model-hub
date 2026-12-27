@@ -1,4 +1,6 @@
-import type { HubSnapshot, HubWindow, SubscriptionSnapshot, UsageWindow } from "./rpc.js"
+import type { HubSnapshot, HubWindow, SubscriptionSnapshot, UsageWindow, WindowApplicability } from "./rpc.js"
+import { hasRequiredWindows, isShortWindow, missingRequiredWindowIDs } from "./hubDisplay.js"
+export { hasRequiredWindows, isShortWindow, missingRequiredWindowIDs, requiredWindowIDs } from "./hubDisplay.js"
 import { formatAge, formatClock, formatRelative, shortHash } from "./usage.js"
 import {
   effectiveRemainingPercent,
@@ -93,11 +95,6 @@ export function finiteNumber(value: unknown): number | null {
     if (Number.isFinite(parsed)) return parsed
   }
   return null
-}
-
-/** True for the 5-hour/rolling window and any future short hourly coding window. */
-export function isShortWindow(id: string): boolean {
-  return id === "5h" || id === "rolling" || /^\d+h$/.test(id)
 }
 
 /** True for weekly and multi-day coding windows. */
@@ -519,20 +516,24 @@ export function ringWindows(windows: readonly HubWindow[]): { outer: HubWindow |
  * a partial reading is not a pass. Go monthly matters alongside rolling and
  * weekly; ZAI monthly and MCP are display only.
  */
-export function requiredWindowIDs(subscriptionID: string): string[] {
-  return subscriptionID === "go" ? ["5h", "weekly", "monthly"] : ["5h", "weekly"]
-}
-
-/** True when every required window and its reset time were reported. */
-export function hasRequiredWindows(subscription: RawSubscription | SubscriptionSnapshot): boolean {
-  return requiredWindowIDs(subscription.id).every((needed) =>
-    subscription.windows.some((window) =>
-      (needed === "5h" ? isShortWindow(window.id) : window.id === needed) &&
-      window.kind !== "mcp" &&
-      !window.displayOnly &&
-      window.resetAt !== null,
-    ),
-  )
+/**
+ * Agent-facing explanation of missing expected windows. It never turns an
+ * omitted window into 0% remaining or exhausted: confirmed non-applicability
+ * is stated only when the provider metadata establishes it; otherwise the
+ * window is "not reported" and routing stays conservative.
+ */
+export function windowApplicabilityLine(subscription: SubscriptionSnapshot): string | null {
+  const applicability = subscription.windowApplicability
+  if (!applicability || (applicability.notApplicable.length === 0 && applicability.notReported.length === 0)) return null
+  const status =
+    applicability.notApplicable.length > 0 && applicability.notReported.length === 0
+      ? applicability.notApplicable.includes("5h")
+        ? `weekly-only (${applicability.notApplicable.join(", ")} not applicable)`
+        : `confirmed not applicable (${applicability.notApplicable.join(", ")})`
+      : applicability.notApplicable.length > 0
+        ? `incomplete (${applicability.notApplicable.join(", ")} not applicable; ${applicability.notReported.join(", ")} not reported, not confirmed non-applicable)`
+        : `incomplete (${applicability.notReported.join(", ")} not reported, not confirmed non-applicable)`
+  return `  Window applicability: ${status} — ${applicability.basis}`
 }
 
 /** Binding windows used for model-routing health: never MCP or ZAI monthly. */
@@ -620,7 +621,7 @@ export function compareSubscriptions(snapshot: HubSnapshot, now: number = Date.n
           : subscription.stale
             ? "stale reading after a failed refresh; never assume healthy"
             : !hasRequiredWindows(subscription)
-              ? `incomplete quota: missing a required window (${requiredWindowIDs(subscription.id).join(", ")}); never assume healthy`
+              ? `incomplete quota: missing required window${missingRequiredWindowIDs(subscription).length === 1 ? "" : "s"} (${missingRequiredWindowIDs(subscription).join(", ")}); ${subscription.windowApplicability?.notReported.length ? `${subscription.windowApplicability.notReported.join(", ")} not reported, not confirmed non-applicable; ` : ""}never assume healthy`
               : tightest?.projectedExhaustAt !== null && tightest?.projectedExhaustAt !== undefined
                 ? `projected exhaustion ${new Date(tightest.projectedExhaustAt).toISOString()} (${tightest.projectionConfidence})`
                 : tightest?.rateNote ?? `${Math.round(tightest?.usedPercent ?? 0)}% used on ${tightest?.label ?? "binding window"}`
@@ -664,6 +665,8 @@ export function hubToolText(snapshot: HubSnapshot, now: number = Date.now()): st
     lines.push(...peakToolLines(sub.peak, now))
     if (sub.windows.length === 0) lines.push("  no quota windows reported; never assume healthy")
     for (const window of sub.windows) lines.push(`  ${windowLineText(window, now)}`)
+    const applicabilityLine = windowApplicabilityLine(sub)
+    if (applicabilityLine) lines.push(applicabilityLine)
     const row = compareSubscriptions(snapshot, now).find((candidate) => candidate.id === sub.id)
     if (row && row.headroom === null && !sub.stale) lines.push(`  headroom unknown: ${row.note}`)
   }
@@ -743,8 +746,10 @@ export function hubRows(snapshot: HubSnapshot, now: number = Date.now()): HubRow
     else {
       for (const window of sub.windows) lines.push(windowLineText(window, now))
       lines.push(...peakToolLines(sub.peak, now).map((line) => line.trimStart()))
+      const applicabilityLine = windowApplicabilityLine(sub)
+      if (applicabilityLine) lines.push(applicabilityLine.trimStart())
       const missing = !hasRequiredWindows(sub)
-      if (missing) lines.push(`partial quota: missing ${requiredWindowIDs(sub.id).join(", ")}; never assume healthy`)
+      if (missing) lines.push(`partial quota: missing ${missingRequiredWindowIDs(sub).join(", ")}; never assume healthy`)
     }
     return {
       id: sub.id,
